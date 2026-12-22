@@ -1,6 +1,6 @@
 # Plan: app de escritorio offline para PDF
 
-Estado (2026-12-22): fase 0 hecha con PDF sintéticos; falta repetirla con PDF reales. Resultados en la sección 8.
+Estado (2026-12-22): fases 0 y 1 hechas. Resultados en las secciones 8 y 9.
 
 ## 1. Principios
 
@@ -34,17 +34,15 @@ Estado (2026-12-22): fase 0 hecha con PDF sintéticos; falta repetirla con PDF r
 ## 3. Arquitectura
 
 ```
-src/pdfapp/
-  core/          sin Qt; se prueba y se usa desde scripts
-    document.py    sesión: ficheros de origen + lista de páginas + ediciones
-    commands.py    operaciones con deshacer/rehacer
-    engine/        único sitio que importa PyMuPDF/pikepdf
-    convert/       docx, imágenes, office
-    ocr.py  forms.py  sign.py  stamp.py
-  workers/       procesos aparte para tareas largas (progreso, cancelar)
-  ui/            ventana, rejilla de miniaturas, visor, paneles
-  cli.py         las mismas operaciones por terminal
-tests/  fixtures/
+src/euamopdf/
+  core/          sin Qt
+    document.py    lista de páginas, deshacer/rehacer, rangos
+    engine.py      único sitio que usa PyMuPDF: abrir, dibujar, componer, dividir
+  session.py     copias privadas de los PDF abiertos
+  workers.py     procesos aparte para el motor
+  ui/            ventana, miniaturas, visor, cola de render
+tests/
+(fases siguientes: core/convert, forms, stamp, ocr, sign; cli.py)
 ```
 
 Decisiones clave:
@@ -104,6 +102,7 @@ Cada fase deja una app utilizable.
 
 Tomadas (2026-12-22):
 
+- **Nombre:** `euamopdf`, como el repositorio.
 - **Linux primero.**
 - **Uso personal y código abierto**, con publicación posterior en GitHub. Licencia del proyecto: AGPL-3.0-or-later, compatible con PyMuPDF.
 
@@ -112,7 +111,6 @@ Pendientes:
 | Decisión | Supuesto mientras tanto |
 |---|---|
 | Idioma de la interfaz | Español, con textos preparados para traducir |
-| Nombre | `pdfapp` provisional |
 
 ## 8. Resultados de la fase 0
 
@@ -130,3 +128,9 @@ Consecuencias para el diseño:
 - **Fuentes incrustadas:** pueden venir sin tabla Unicode, y PyMuPDF cree entonces que no contienen ninguna letra. Se reconstruye la tabla a partir del texto del documento (`spikes/s2b_font.py`). Si falta alguna letra, se usa la misma familia del sistema vía fontconfig, o una parecida avisando.
 - **DOCX:** en la fase 2, postprocesar la salida de pdf2docx para recuperar listas y títulos.
 - **`libxcb-cursor0`:** Qt la necesita en X11 y Mint 21.3 no la trae. En desarrollo se instala con apt; el paquete final la incluye.
+
+## 9. Resultados de la fase 1
+
+- `Document.select` de PyMuPDF descarta el formulario, las capas y los adjuntos del PDF. `engine._select` los conserva; usar siempre esa función.
+- Comprobado con 4 PDF reales (57 páginas mezcladas, invertidas y giradas): resultado válido para qpdf y mismo aspecto que los originales.
+- Pendiente: dividir por tamaño, recortar, cancelar tareas largas, etiquetas de página (i, ii, 1…) tras reordenar. Falta probar con un escaneado y un formulario con campos reales.

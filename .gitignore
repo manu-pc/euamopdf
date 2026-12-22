@@ -4,3 +4,6 @@ build/
 dist/
 *.spec
 spikes/out/
+
+# Muestras personales: no publicar
+pdfs/

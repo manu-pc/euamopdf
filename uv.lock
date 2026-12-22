@@ -21,6 +21,37 @@ wheels = [
 ]
 
 [[package]]
+name = "euamopdf"
+version = "0.0.1"
+source = { editable = "." }
+dependencies = [
+    { name = "pdf2docx" },
+    { name = "pikepdf" },
+    { name = "pymupdf" },
+    { name = "pyside6-essentials" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pyinstaller" },
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "pdf2docx", specifier = ">=0.5.13" },
+    { name = "pikepdf", specifier = ">=10.18.5" },
+    { name = "pymupdf", specifier = ">=2.3" },
+    { name = "pyside6-essentials", specifier = ">=6.12.1" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pyinstaller", specifier = ">=6.22.3" },
+    { name = "pytest", specifier = ">=9.2.0" },
+]
+
+[[package]]
 name = "fire"
 version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
@@ -393,37 +424,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/96/02/0b97863cc45761f6d076d2973038c79460b4364b49ea4cc2f015a2e8c1d5/pdf2docx-0.5.13.tar.gz", hash = "sha256:75eff485d4fdcd28237783a65c1bc5e9eaf9fbc747fcacee6c5c16c8ffa7a6a9", size = 18315032, upload-time = "2026-05-01T10:55:34.342Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/71/4d/4041fddff079a2cd0c87612afe74a16d2cf032b2aa73ecddbc6bca2a04fe/pdf2docx-0.5.13-py3-none-any.whl", hash = "sha256:a293e9e78d89b12a4a43fcefba1346de220681c3daf20b8a7d3e1fce77f0fe97", size = 123863, upload-time = "2026-05-01T10:55:32.716Z" },
-]
-
-[[package]]
-name = "pdfapp"
-version = "0.0.1"
-source = { editable = "." }
-dependencies = [
-    { name = "pdf2docx" },
-    { name = "pikepdf" },
-    { name = "pymupdf" },
-    { name = "pyside6-essentials" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pyinstaller" },
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "pdf2docx", specifier = ">=0.5.13" },
-    { name = "pikepdf", specifier = ">=10.18.5" },
-    { name = "pymupdf", specifier = ">=2.3" },
-    { name = "pyside6-essentials", specifier = ">=6.12.1" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pyinstaller", specifier = ">=6.22.3" },
-    { name = "pytest", specifier = ">=9.2.0" },
 ]
 
 [[package]]
