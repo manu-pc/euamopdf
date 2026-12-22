@@ -16,7 +16,10 @@ NOTE_SIZE = 20.0
 
 @dataclass(frozen=True)
 class Edit:
-    kind: str  # uno de TEXT_MARKS, "note", "text", "ink" o "image"
+    # Añadidos: uno de TEXT_MARKS, "note", "text", "ink", "image" o "link".
+    # Cambios sobre lo que ya había: "retext" (línea), "reimage" (imagen), "redact" (censura)
+    # y "unlink" (enlace quitado).
+    kind: str
     rects: tuple[Rect, ...] = ()  # varias líneas en TEXT_MARKS; una caja en los demás
     color: str = "#000000"
     text: str = ""
@@ -24,6 +27,18 @@ class Edit:
     turn: int = 0  # giro con el que se veía la página al crearlo, para que quede derecho
     strokes: tuple[tuple[Point, ...], ...] = ()
     path: str = ""  # imagen, en la carpeta de la sesión
+    old: str = ""  # retext: texto original de la línea
+    origin: Rect | None = None  # reimage: dónde estaba la imagen; sin `rects`, se elimina
+    page: tuple[int | None, int] | None = None  # link: página de destino; si no, la dirección va en `text`
+
+    @property
+    def visible(self) -> bool:
+        """Se puede señalar en la página (una imagen eliminada, no)."""
+        return bool(self.strokes or self.rects) and self.kind != "unlink"
+
+    @property
+    def movable(self) -> bool:
+        return self.kind != "retext"
 
     @property
     def box(self) -> Rect:
@@ -67,10 +82,36 @@ class Field:
 
 
 @dataclass(frozen=True)
+class TextLine:
+    rect: Rect
+    text: str
+    size: float
+    color: str
+
+
+@dataclass(frozen=True)
+class Link:
+    rect: Rect
+    uri: str = ""
+    page: int = -1  # página del mismo PDF
+
+
+@dataclass(frozen=True)
+class Bookmark:
+    level: int
+    title: str
+    page: tuple[int | None, int]  # (origen, índice): sigue a la página aunque se mueva
+    top: float | None = None
+
+
+@dataclass(frozen=True)
 class PageInfo:
     words: tuple[tuple[float, float, float, float, str, int], ...]  # caja, palabra, nº de línea
     fields: tuple[Field, ...]
     notes: tuple[tuple[Rect, str], ...]  # comentarios que ya traía el PDF
+    lines: tuple[TextLine, ...] = ()
+    images: tuple[Rect, ...] = ()
+    links: tuple[Link, ...] = ()
 
 
 def to_screen(size: Point, turn: int, p: Point) -> Point:

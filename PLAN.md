@@ -1,6 +1,6 @@
 # Plan: app de escritorio offline para PDF
 
-Estado (2026-12-22): fases 0 a 3 hechas. Resultados en las secciones 8 a 11.
+Estado (2026-12-22): fases 0 a 4 hechas. Resultados en las secciones 8 a 12.
 
 ## 1. Principios
 
@@ -40,6 +40,7 @@ src/euamopdf/
     marks.py       numeración, encabezado y pie, marca de agua
     edits.py       anotaciones, campos y contraseñas; coordenadas
     engine.py      PyMuPDF: abrir, dibujar, rellenar, anotar, componer, guardar
+    content.py     texto e imágenes que ya tiene el PDF, censura
     convert.py     imágenes, Office, Word, compresión
     progress.py    avance de la tarea en curso
   session.py     copias privadas de los PDF abiertos
@@ -155,3 +156,13 @@ Consecuencias para el diseño:
 - **Contraseñas:** AES-256. Un PDF abierto con contraseña la conserva al guardarlo.
 - **Límites:** no se ejecuta el JavaScript de los formularios (sumas automáticas, formatos) ni se admite XFA dinámico. Las anotaciones que ya traía el PDF se ven, pero no se pueden cambiar ni borrar.
 - **Pendiente:** formas, importar/exportar datos de formularios, crear campos (fase 5).
+
+## 12. Resultados de la fase 4
+
+- **PyMuPDF fijado a 1.28 (`<2`).** De la 2.0 a la 2.3, al borrar una palabra el resto de su línea se desplaza (8 puntos en la prueba). Antes de subir de versión, pasar `tests/test_content.py`.
+- **Cambiar texto:** por líneas. Lo anterior al cambio no se toca y lo que se conserva detrás mantiene su fuente y su separación. Se reutiliza la fuente incrustada si tiene las letras; si no, se usa una parecida y se avisa.
+- **Censura:** elimina texto, píxeles, trazos, campos, notas y enlaces de la zona, y también el texto oculto para accesibilidad (`/ActualText`), que PyMuPDF deja en el fichero. Después se vuelve a leer la página y, si queda algo, no se guarda. Las pruebas buscan el dato en el fichero descomprimido, también al dividir, comprimir, aplanar y pasar a Word.
+- **La censura no toca** los marcadores, los adjuntos, los metadatos ni otras apariciones del mismo dato: la app lo recuerda al guardar.
+- **Dibujos:** uno con curvas o muchos trazos se elimina entero aunque la censura solo lo toque, junto con los que haya dentro de su recuadro (se ve en la vista previa). Los fondos, marcos y líneas sencillas tapados en parte se conservan bajo el negro.
+- **Límites:** el texto no se reparte entre líneas (uno más largo se sale por la derecha), y no se cambian textos inclinados ni los que forman parte de una imagen.
+- **Pendiente:** buscar y censurar todas las apariciones.

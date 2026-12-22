@@ -8,10 +8,13 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, 
 from PySide6.QtWidgets import QApplication, QComboBox, QInputDialog, QLineEdit, QMenu, QPlainTextEdit, QWidget
 
 from ..core import engine
-from ..core.edits import (NOTE_SIZE, TEXT_MARKS, Edit, Field, PageInfo, from_screen, line_rects, select_words,
+from ..core.edits import (NOTE_SIZE, TEXT_MARKS, Edit, Field, Link, PageInfo, from_screen, line_rects, select_words,
                           to_screen, turn_rect, words_text)
+from .dialogs import LinkDialog
 
 SELECT = "select"
+AREA = (*TEXT_MARKS, "redact", "link")  # se aplican a palabras o a un rectángulo
+PICTURES = ("image", "reimage")
 HANDLE = 9
 INK_WIDTH = 2.0
 
@@ -20,6 +23,9 @@ class Editor(QObject):
     changed = Signal()  # el documento ha cambiado sin cambiar sus páginas
     selection_changed = Signal()
     tool_finished = Signal()  # volver a la herramienta de selección
+    text_changed = Signal(int, object)  # página y línea reescrita
+    follow = Signal(str, int)  # dirección o fila de la página enlazada
+    image_action = Signal(str)  # "replace" o "save", sobre la imagen seleccionada
 
     def __init__(self, viewer):
         super().__init__(viewer)
@@ -30,6 +36,7 @@ class Editor(QObject):
         self.text_size = 12.0
         self.image: tuple[str, float] | None = None  # firma por colocar: ruta y proporción ancho/alto
         self.selected: tuple[int, int] | None = None  # página, anotación
+        self.virtual: Edit | None = None  # imagen del PDF señalada pero aún sin cambiar; índice -1
         self.words: tuple[int, list[int]] | None = None  # página, palabras seleccionadas
         self._press: tuple[int, tuple[float, float]] | None = None
         self._last: tuple[float, float] | None = None
@@ -47,7 +54,7 @@ class Editor(QObject):
         self.finish()
         chosen = self.words
         self.tool = tool
-        if tool in TEXT_MARKS and chosen:  # con texto ya seleccionado, se marca directamente
+        if tool in AREA and chosen:  # con texto ya seleccionado, se marca directamente
             self._mark_words(*chosen)
             self.tool_finished.emit()
         keep = self.selected if tool == SELECT else None  # lo recién colocado queda listo para ajustar
@@ -59,11 +66,11 @@ class Editor(QObject):
 
     def _cursor(self):
         S = Qt.CursorShape
-        return {SELECT: S.ArrowCursor, "text": S.IBeamCursor, **dict.fromkeys(TEXT_MARKS, S.IBeamCursor)}.get(
+        return {SELECT: S.ArrowCursor, "text": S.IBeamCursor, "edit": S.ArrowCursor, **dict.fromkeys(TEXT_MARKS, S.IBeamCursor)}.get(
             self.tool, S.CrossCursor)
 
     def clear(self) -> None:
-        self.selected = self.words = self._press = self._last = None
+        self.selected = self.words = self._press = self._last = self.virtual = None
         self._stroke = []
         self._resizing = False
         self.selection_changed.emit()
@@ -79,6 +86,8 @@ class Editor(QObject):
     def selected_edit(self) -> Edit | None:
         if self.selected:
             row, i = self.selected
+            if i == -1:
+                return self.virtual
             if row < len(self.document.pages) and i < len(self.document.pages[row].edits):
                 return self.document.pages[row].edits[i]
             self.selected = None
@@ -95,10 +104,22 @@ class Editor(QObject):
             QApplication.clipboard().setText(text)
 
     def delete(self) -> None:
-        if self.selected_edit():
-            self.document.change_edit(*self.selected, None)
-            self.selected = None
-            self._touch()
+        """Borra lo seleccionado. Quitar un cambio de texto o una censura restaura el original."""
+        edit = self.selected_edit()
+        if not edit:
+            return
+        self._store(replace(edit, rects=(), path="") if edit.kind == "reimage" else None)
+        self.selected = None
+        self._touch()
+
+    def _store(self, edit: Edit | None) -> None:
+        """Guarda el cambio de la anotación o imagen seleccionada."""
+        row, i = self.selected
+        if i == -1:
+            self.virtual = None
+            self.selected = row, self.document.add_edit(row, edit, self.tr("cambiar imagen"))
+        else:
+            self.document.change_edit(row, i, edit)
 
     def recolor(self, color: str) -> None:
         """Cambia el color de la herramienta activa o de la anotación seleccionada."""
@@ -143,7 +164,9 @@ class Editor(QObject):
     def _hit(self, row: int, p) -> int | None:
         margin = 3 / self.viewer.scale
         for i, e in reversed(list(enumerate(self.document.pages[row].edits))):
-            for r in e.rects if e.kind in TEXT_MARKS else (e.box,):
+            if not e.visible:
+                continue
+            for r in e.rects or (e.box,):
                 if r[0] - margin <= p[0] <= r[2] + margin and r[1] - margin <= p[1] <= r[3] + margin:
                     return i
         return None
@@ -157,20 +180,23 @@ class Editor(QObject):
 
     def _on_handle(self, pos: QPointF) -> bool:
         edit = self.selected_edit()
-        if not edit or edit.kind != "image":
+        if not edit or edit.kind not in PICTURES:
             return False
         corner = self._view_rect(self.selected[0], edit.box).bottomRight()
         return (pos - corner).manhattanLength() <= 2 * HANDLE
 
     # --- ratón ----------------------------------------------------------------------
-    def press(self, pos: QPointF) -> None:
+    def press(self, pos: QPointF, ctrl: bool = False) -> None:
         self.finish()
         row = self.viewer.row_at(pos)
         if row is None:
             self.clear()
             return
         p = self._source(row, pos)
-        if self.tool == SELECT:
+        if self.tool in (SELECT, "edit"):
+            if ctrl and (link := self.link_at(row, p)):
+                self.follow.emit(link.uri, link.page)
+                return
             if self._on_handle(pos):
                 self._resizing = True
                 self._press, self._last = (self.selected[0], p), p
@@ -179,6 +205,12 @@ class Editor(QObject):
             self.clear()
             if hit is not None:
                 self.selected = row, hit
+                if self.tool == "edit" and self.selected_edit().kind == "retext":
+                    self._rewrite(row, i=hit)
+                    return
+            elif self.tool == "edit":
+                if not self._pick(row, p):
+                    return
             elif field is not None:
                 self.open_field(row, field)
                 return
@@ -196,8 +228,15 @@ class Editor(QObject):
             self._place_image(row, *self._screen(row, pos))
             self.tool_finished.emit()
         else:
+            if self.tool == "link" and (link := self.link_at(row, p)):
+                self.edit_link(row, link)
+                return
             self._press, self._last = (row, p), p
             self._stroke = [p]
+            info = self.info(row)
+            # Censurar o enlazar una zona libre: solo se eligen palabras si se empieza sobre una.
+            self._free = self.tool in ("redact", "link") and not any(
+                w[0] <= p[0] <= w[2] and w[1] <= p[1] <= w[3] for w in (info.words if info else ()))
 
     def move(self, pos: QPointF) -> None:
         if not self._press:
@@ -209,7 +248,7 @@ class Editor(QObject):
         if self.tool == "ink":
             if abs(p[0] - self._stroke[-1][0]) + abs(p[1] - self._stroke[-1][1]) > 0.7:
                 self._stroke.append(p)
-        elif not self.selected:
+        elif not self.selected and not (self.tool in AREA and self._free):
             info = self.info(row)
             self.words = (row, select_words(info.words, start, p)) if info and info.words else None
         self.viewer.viewport().update()
@@ -226,18 +265,18 @@ class Editor(QObject):
         if tool == "ink":
             self._add(row, Edit("ink", color=self.colors["ink"], size=INK_WIDTH, strokes=(tuple(stroke),)),
                       self.tr("dibujo"))
-        elif tool in TEXT_MARKS and moved:
+        elif tool in AREA and moved:
             if words:
                 self._mark_words(*words)
             else:  # página sin texto, p. ej. escaneada: se marca el rectángulo
                 box = (min(start[0], end[0]), min(start[1], end[1]), max(start[0], end[0]), max(start[1], end[1]))
                 if box[2] - box[0] > 3 and box[3] - box[1] > 3:
-                    self._add(row, Edit(tool, (box,), self.colors[tool]), self.tr("marcar texto"))
+                    self._mark(row, (box,))
             self.words = None
-        elif edit and moved:
+        elif edit and moved and edit.movable:
             new = (replace(edit, rects=(self._resized(row, edit, end),)) if resizing
                    else edit.moved(end[0] - start[0], end[1] - start[1]))
-            self.document.change_edit(*self.selected, new)
+            self._store(new)
             self._touch()
         self.selection_changed.emit()
         self.viewer.viewport().update()
@@ -245,6 +284,14 @@ class Editor(QObject):
     def double_click(self, pos: QPointF) -> None:
         edit = self.selected_edit()
         if self.tool != SELECT or not edit:
+            return
+        if edit.kind == "retext":
+            self._press = None
+            self._rewrite(self.selected[0], i=self.selected[1])
+            return
+        if edit.kind == "link":
+            self._press = None
+            self.edit_link(self.selected[0], self.link_at(self.selected[0], edit.rects[0][:2]))
             return
         self._press = None
         row, i = self.selected
@@ -269,7 +316,149 @@ class Editor(QObject):
         for r, text in info.notes if info else ():
             if r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3]:
                 return text
+        if link := self.link_at(row, p):
+            where = link.uri or self.tr("Página {}").format(link.page + 1)
+            return self.tr("{}\nCtrl+clic para abrir").format(where)
         return ""
+
+    # --- contenido original: líneas e imágenes ------------------------------------------
+    def _lines(self, row: int):
+        """Líneas que aún no se han cambiado."""
+        info = self.info(row)
+        done = {e.rects[0] for e in self.document.pages[row].edits if e.kind == "retext"}
+        return [x for x in (info.lines if info else ()) if x.rect not in done]
+
+    def _images(self, row: int):
+        info = self.info(row)
+        done = {e.origin for e in self.document.pages[row].edits if e.kind == "reimage"}
+        return [r for r in (info.images if info else ()) if r not in done]
+
+    def _pick(self, row: int, p) -> bool:
+        """Señala lo que hay en `p`. True si es una imagen, que se puede arrastrar."""
+        inside = lambda r: r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3]
+        line = next((x for x in self._lines(row) if inside(x.rect)), None)
+        if line:
+            self._rewrite(row, line=line)
+            return False
+        images = sorted((r for r in self._images(row) if inside(r)), key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+        if not images:
+            return False
+        self.virtual = Edit("reimage", (images[0],), origin=images[0])
+        self.selected = row, -1
+        return True
+
+    def _rewrite(self, row: int, line=None, i: int | None = None) -> None:
+        """Cambiar una línea del PDF: `line`, o la ya cambiada que guarda la anotación `i`."""
+        ref = self.document.pages[row]
+        old = ref.edits[i] if i is not None else None
+        rect, original, text = (old.rects[0], old.old, old.text) if old else (line.rect, line.text, line.text)
+        self.clear()
+
+        def store(new: str) -> None:
+            if new == text:
+                return
+            edit = Edit("retext", (rect,), text=new, old=original) if new != original else None
+            self.document.replace_edits(row, i, (edit,) if edit else (), self.tr("cambiar texto"))
+            self._touch()
+            if edit and new:
+                self.text_changed.emit(row, edit)
+        if ref.rotation:
+            new, ok = QInputDialog.getText(self.viewer, self.tr("Cambiar texto"), self.tr("Texto de la línea:"),
+                                           QLineEdit.EchoMode.Normal, text)
+            if ok:
+                store(new)
+            return
+        self._field = None
+        box = QLineEdit(text)
+        size = line.size if line else (rect[3] - rect[1]) * 0.8
+        box.setFont(self._font(size))
+        box.setStyleSheet("color: black; background: #fffbe6; border: 1px solid #3080ff; padding: 0")
+        area = self._view_rect(row, rect).adjusted(-3, -2, 3, 2)
+        page = self.viewer.page_rect(row)
+        area.setRight(max(area.right(), min(page.right(), area.left() + 260)))
+        self._show(box, area, lambda: store(box.text()))
+
+    def replace_image(self, path: str, ratio: float) -> None:
+        """Pone otra imagen en el hueco de la seleccionada, sin deformarla."""
+        edit = self.selected_edit()
+        if not edit or edit.kind not in PICTURES:
+            return
+        ref = self.document.pages[self.selected[0]]
+        x0, y0, x1, y1 = turn_rect(to_screen, ref.size, ref.rotation, edit.rects[0])
+        w = min(x1 - x0, (y1 - y0) * ratio)
+        h, cx, cy = w / ratio, (x0 + x1) / 2, (y0 + y1) / 2
+        box = turn_rect(from_screen, ref.size, ref.rotation, (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2))
+        self._store(replace(edit, rects=(box,), path=path, turn=ref.rotation))
+        self._touch()
+
+    def context_menu(self, pos: QPointF, where) -> None:
+        if self.tool not in (SELECT, "edit"):
+            return
+        row = self.viewer.row_at(pos)
+        if row is None:
+            return
+        p = self._source(row, pos)
+        hit = self._hit(row, p)
+        self.finish()
+        self.clear()
+        if hit is not None:
+            self.selected = row, hit
+        elif self.tool == "edit" and not any(
+                x.rect[0] <= p[0] <= x.rect[2] and x.rect[1] <= p[1] <= x.rect[3] for x in self._lines(row)):
+            self._pick(row, p)
+        edit = self.selected_edit()
+        if not edit:
+            return
+        self.selection_changed.emit()
+        self.viewer.viewport().update()
+        menu = QMenu(self.viewer)
+        if edit.kind in PICTURES:
+            menu.addAction(self.tr("Sustituir imagen…"), lambda: self.image_action.emit("replace"))
+        if edit.kind == "reimage":
+            menu.addAction(self.tr("Guardar imagen original…"), lambda: self.image_action.emit("save"))
+        restore = edit.kind in ("retext", "redact")
+        menu.addAction(self.tr("Deshacer este cambio") if restore else self.tr("Eliminar"), self.delete)
+        menu.popup(where)
+
+    # --- enlaces -----------------------------------------------------------------------
+    def _row_of(self, key) -> int:
+        return next((n for n, r in enumerate(self.document.pages) if (r.source, r.index) == key), -1)
+
+    def links(self, row: int) -> list[Link]:
+        """Enlaces vigentes; `page` es ya la fila en este documento."""
+        ref, info = self.document.pages[row], self.info(row)
+        gone = {e.rects[0] for e in ref.edits if e.kind == "unlink"}
+        own = [Link(r, e.text, self._row_of(e.page) if e.page else -1)
+               for e in ref.edits if e.kind == "link" for r in e.rects]
+        return own + [Link(x.rect, x.uri, -1 if x.uri else self._row_of((ref.source, x.page)))
+                      for x in (info.links if info else ()) if x.rect not in gone]
+
+    def link_at(self, row: int, p) -> Link | None:
+        return next((x for x in self.links(row) if x.rect[0] <= p[0] <= x.rect[2] and x.rect[1] <= p[1] <= x.rect[3]
+                     and (x.uri or x.page >= 0)), None)
+
+    def _ask_link(self, link: Link | None) -> LinkDialog | None:
+        dialog = LinkDialog(len(self.document.pages), link.uri if link else "", link.page if link else -1,
+                            link is not None, self.viewer)
+        return dialog if dialog.exec() else None
+
+    def _link_edit(self, rects, dialog: LinkDialog) -> Edit:
+        uri, page = dialog.value()
+        ref = self.document.pages[page]
+        return Edit("link", rects, text=uri, page=None if uri else (ref.source, ref.index))
+
+    def edit_link(self, row: int, link: Link) -> None:
+        dialog = self._ask_link(link)
+        if not dialog:
+            return
+        own = next((i for i, e in enumerate(self.document.pages[row].edits)
+                    if e.kind == "link" and link.rect in e.rects), None)
+        rects = self.document.pages[row].edits[own].rects if own is not None else (link.rect,)
+        new = [] if dialog.removed else [self._link_edit(rects, dialog)]
+        if own is None:
+            new.insert(0, Edit("unlink", (link.rect,)))
+        self.document.replace_edits(row, own, new, self.tr("enlace"))
+        self._touch()
 
     # --- crear anotaciones ------------------------------------------------------------
     def _add(self, row: int, edit: Edit, label: str) -> None:
@@ -281,8 +470,16 @@ class Editor(QObject):
     def _mark_words(self, row: int, chosen: list[int]) -> None:
         info = self.info(row)
         if info and chosen:
-            self._add(row, Edit(self.tool, line_rects(info.words, chosen), self.colors[self.tool]),
-                      self.tr("marcar texto"))
+            self._mark(row, line_rects(info.words, chosen))
+
+    def _mark(self, row: int, rects) -> None:
+        if self.tool == "link":
+            if dialog := self._ask_link(None):
+                self._add(row, self._link_edit(rects, dialog), self.tr("enlace"))
+        elif self.tool == "redact":
+            self._add(row, Edit("redact", rects), self.tr("censurar"))
+        else:
+            self._add(row, Edit(self.tool, rects, self.colors[self.tool]), self.tr("marcar texto"))
 
     @staticmethod
     def _text_edit(ref, turn: int, x: float, y: float, text: str, size: float, color: str) -> Edit:
@@ -391,6 +588,7 @@ class Editor(QObject):
 
     # --- formularios ------------------------------------------------------------------
     _field: tuple[int, int] | None = None
+    _free = False
 
     def value(self, row: int, field: Field) -> str:
         return dict(self.document.source_values(self.document.pages[row].source)).get(field.name, field.value)
@@ -466,12 +664,22 @@ class Editor(QObject):
         if self.tool == SELECT and info:
             for f in info.fields:
                 p.fillRect(self._view_rect(row, f.rect), QColor(48, 128, 255, 38))
+        thin = QPen(QColor(48, 128, 255, 130), 1)
+        if self.tool == "edit":
+            p.setPen(thin)
+            for r in (*(x.rect for x in self._lines(row)), *self._images(row)):
+                p.drawRect(self._view_rect(row, r))
+        elif self.tool == "link":
+            p.setPen(thin)
+            for link in self.links(row):
+                p.fillRect(self._view_rect(row, link.rect), QColor(48, 128, 255, 38))
+                p.drawRect(self._view_rect(row, link.rect))
         if self.words and self.words[0] == row and info:
             color = QColor(self.colors[self.tool]) if self.tool in TEXT_MARKS else QColor(blue)
             color.setAlpha(90)
             for r in line_rects(info.words, self.words[1]):
                 p.fillRect(self._view_rect(row, r), color)
-        elif self._press and self._press[0] == row and self._last and self.tool in TEXT_MARKS:
+        elif self._press and self._press[0] == row and self._last and self.tool in AREA:
             (x0, y0), (x1, y1) = self._press[1], self._last
             p.setPen(QPen(blue, 1, Qt.PenStyle.DashLine))
             p.drawRect(self._view_rect(row, (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))))
@@ -489,10 +697,11 @@ class Editor(QObject):
             box = edit.box
             if self._press and self._last:
                 (sx, sy), (ex, ey) = self._press[1], self._last
-                box = self._resized(row, edit, self._last) if self._resizing else edit.moved(ex - sx, ey - sy).box
+                box = (self._resized(row, edit, self._last) if self._resizing
+                       else edit.moved(ex - sx, ey - sy).box if edit.movable else box)
             rect = self._view_rect(row, box).adjusted(-2, -2, 2, 2)
             p.setPen(QPen(blue, 1.5, Qt.PenStyle.DashLine))
             p.drawRect(rect)
-            if edit.kind == "image":
+            if edit.kind in PICTURES:
                 p.fillRect(QRectF(rect.right() - HANDLE / 2, rect.bottom() - HANDLE / 2, HANDLE, HANDLE), blue)
         p.restore()

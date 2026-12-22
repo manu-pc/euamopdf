@@ -6,17 +6,18 @@ import shutil
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
-from PySide6.QtWidgets import (QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
+from PySide6.QtCore import QEventLoop, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence
+from PySide6.QtWidgets import (QDockWidget, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QSplitter, QStackedWidget, QStyle, QToolButton)
 
 from ..core import convert, engine
 from ..core.document import Content, Document, PageRef
-from ..core.edits import Protection
+from ..core.edits import Bookmark, Protection
 from ..session import Session
 from ..workers import Worker
-from .dialogs import ChoiceDialog, ColorButton, HeaderDialog, ImagesDialog, ProtectDialog, WatermarkDialog
+from .bookmarks import BookmarkPanel
+from .dialogs import ChoiceDialog, ColorButton, HeaderDialog, ImagesDialog, ProtectDialog, WatermarkDialog, clean_uri
 from .editing import SELECT
 from .render import Renderer
 from .signature import SignatureDialog
@@ -77,6 +78,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self._zoom_label)
         self._make_actions()
         self._make_tools()
+        self._make_bookmarks()
 
         self.thumbs.moved.connect(lambda rows, at: self._edit(self.document.move, rows, at))
         self.thumbs.files_dropped.connect(self.insert_files)
@@ -129,6 +131,9 @@ class MainWindow(QMainWindow):
         self.thumbs.addAction(self.a_delete)
         self.a_copy = act(t("Copiar texto"), self.viewer.editor.copy, K.Copy, "edit-copy")
         self.a_protect = act(t("Proteger con contraseña…"), self.protect, None, "dialog-password")
+        self.a_clean = QAction(t("Quitar metadatos al guardar"), self, checkable=True)
+        self.a_clean.setToolTip(t("Título, autor, programas y fechas"))
+        self.a_clean.triggered.connect(lambda on: self._change_marks(self.document.set_clean, on))
         self.a_flat = act(t("PDF aplanado…"), self.export_flat)
         self.a_dup = act(t("Duplicar"), lambda: self._on_rows(self.document.duplicate), "Ctrl+D")
         self.a_blank = act(t("Insertar página en blanco"), self.insert_blank, "Ctrl+B")
@@ -158,14 +163,14 @@ class MainWindow(QMainWindow):
         self.a_export.setIcon(icon if not icon.isNull() else self.style().standardIcon(S.SP_ArrowUp))
         self.a_export.setIconText(t("Exportar"))
         fill(bar.addMenu(t("&Archivo")), [self.a_open, self.a_add, None, self.a_save, self.a_save_as,
-                                          self.a_export, self.a_protect, None, self.a_extract, self.a_split, None, self.a_quit])
+                                          self.a_export, self.a_protect, self.a_clean, None, self.a_extract, self.a_split, None, self.a_quit])
         fill(bar.addMenu(t("&Editar")), [self.a_undo, self.a_redo, None, self.a_copy, self.a_all])
         page_items = [self.a_left, self.a_right, None, self.a_dup, self.a_blank, self.a_delete, None, self.a_extract]
         self._annotate_menu = QMenu(t("A&notar"), self)
         self._page_menu = fill(bar.addMenu(t("&Páginas")), page_items)
         bar.addMenu(self._annotate_menu)
         fill(bar.addMenu(t("&Marcas")), [self.a_header, self.a_mark])
-        fill(bar.addMenu(t("&Ver")), [self.a_in, self.a_out, self.a_real, self.a_fit])
+        self._view_menu = fill(bar.addMenu(t("&Ver")), [self.a_in, self.a_out, self.a_real, self.a_fit])
         tools = self.addToolBar(t("Principal"))
         tools.setMovable(False)
         tools.setIconSize(QSize(20, 20))
@@ -189,10 +194,17 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self._tools = {}
         group = QActionGroup(self)
-        for tool, text, key in ((SELECT, t("Seleccionar"), ""), ("highlight", t("Resaltar"), "Ctrl+H"),
+        for item in ((SELECT, t("Seleccionar"), ""), ("highlight", t("Resaltar"), "Ctrl+H"),
                                 ("underline", t("Subrayar"), "Ctrl+U"), ("strikeout", t("Tachar"), ""),
                                 ("note", t("Nota"), ""), ("text", t("Escribir"), "Ctrl+T"),
-                                ("ink", t("Dibujar"), ""), ("image", t("Firma"), "")):
+                                ("ink", t("Dibujar"), ""), ("image", t("Firma"), ""), None,
+                                ("edit", t("Modificar"), "Ctrl+M"), ("link", t("Enlace"), "Ctrl+K"),
+                                ("redact", t("Censurar"), "")):
+            if item is None:
+                bar.addSeparator()
+                self._annotate_menu.addSeparator()
+                continue
+            tool, text, key = item
             a = QAction(text, self, checkable=True, checked=tool == SELECT)
             if key:
                 a.setShortcut(QKeySequence(key))
@@ -213,6 +225,122 @@ class MainWindow(QMainWindow):
         editor.tool_finished.connect(lambda: self._tools[SELECT].trigger())
         editor.changed.connect(self._content_changed)
         editor.selection_changed.connect(self._sync_tools)
+        editor.text_changed.connect(self._check_fonts)
+        editor.follow.connect(self._follow_link)
+        editor.image_action.connect(self._image_action)
+        self._tools["edit"].setToolTip(t("Cambiar el texto y las imágenes que ya tiene el PDF"))
+        self._tools["redact"].setToolTip(t("Eliminar de verdad lo que haya debajo, al guardar"))
+
+    def _check_fonts(self, row: int, edit) -> None:
+        """Avisa si el texto nuevo no se puede escribir con la fuente original."""
+        ref = self.document.pages[row]
+        fonts = self._try(self.tr("Cambiar texto"), self.tr("Comprobando la fuente…"), engine.substitutes,
+                          self.session.sources[ref.source], ref.index, edit)
+        if fonts is None:
+            self._history(self.document.undo)
+        elif fonts:
+            self.statusBar().showMessage(self.tr("A la fuente original le faltan letras: se usa {}, parecida")
+                                         .format(" y ".join(fonts)), 10000)
+
+    def _follow_link(self, uri: str, page: int) -> None:
+        if page >= 0:
+            self.viewer.go_to(page)
+        elif not clean_uri(uri):
+            QMessageBox.warning(self, self.tr("Enlace"), self.tr("Por seguridad no se abre esta dirección:\n{}").format(uri))
+        elif QMessageBox.question(self, self.tr("Enlace"), self.tr("¿Abrir esta dirección en el navegador?\n{}")
+                                  .format(uri)) == QMessageBox.StandardButton.Yes:
+            QDesktopServices.openUrl(QUrl(uri))
+
+    def _image_action(self, action: str) -> None:
+        editor = self.viewer.editor
+        edit = editor.selected_edit()
+        if not edit:
+            return
+        if action == "save":
+            ref = self.document.pages[editor.selected[0]]
+            path = self._ask_target(self.tr("Guardar imagen"), self.tr("{} (imagen).png").format(self.stem), ".png")
+            if path:
+                self._try(self.tr("Guardar imagen"), self.tr("Guardando…"), engine.save_image,
+                          self.session.sources[ref.source], ref.index, edit.origin, path,
+                          folder=os.path.dirname(os.path.realpath(path)))
+            return
+        selected, virtual = editor.selected, editor.virtual
+        path, _ = QFileDialog.getOpenFileName(self, self.tr("Sustituir imagen"), self._folder(),
+                                              f"Imágenes ({_patterns(convert.IMAGES)})")
+        if not path:
+            return
+        image = QImage(path)
+        if image.isNull():
+            QMessageBox.warning(self, self.tr("Sustituir imagen"), self.tr("No se puede leer la imagen."))
+            return
+        copy = self.session.new_path(".png")
+        image.save(copy)
+        editor.selected, editor.virtual = selected, virtual
+        editor.replace_image(copy, image.width() / image.height())
+
+    # --- marcadores ----------------------------------------------------------------
+    def _make_bookmarks(self) -> None:
+        self.bookmarks = BookmarkPanel()
+        self._dock = QDockWidget(self.tr("Marcadores"), self)
+        self._dock.setWidget(self.bookmarks)
+        self._dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._dock)
+        self._dock.hide()
+        self._shown_bookmarks = None
+        action = self._dock.toggleViewAction()
+        action.setShortcut(QKeySequence("F9"))
+        self._view_menu.addSeparator()
+        self._view_menu.addAction(action)
+        action.triggered.connect(lambda: self._load_bookmarks())
+        self.bookmarks.edited.connect(self._bookmarks_edited)
+        self.bookmarks.activated.connect(self._go_to_key)
+        self.bookmarks.add_requested.connect(self.add_bookmark)
+
+    def _current_bookmarks(self) -> list:
+        """Los propios del documento o, si no se han tocado, los de los PDF de origen."""
+        if self.document.bookmarks is not None:
+            here = {(r.source, r.index) for r in self.document.pages}
+            return [b for b in self.document.bookmarks if b.page in here]
+        if not self.document.pages:
+            return []
+        return self._try(self.tr("Marcadores"), self.tr("Leyendo marcadores…"), engine.outline,
+                         self.document.pages, self.session.sources) or []
+
+    def _load_bookmarks(self) -> None:
+        if not self._dock.isVisible():
+            return
+        state = self.document.bookmarks, tuple((r.source, r.index) for r in self.document.pages)
+        if state != self._shown_bookmarks:
+            self._shown_bookmarks = state
+            self.bookmarks.show_bookmarks(self._current_bookmarks())
+
+    def _bookmarks_edited(self, items: list) -> None:
+        self.document.set_bookmarks(items)
+        self._shown_bookmarks = self.document.bookmarks, tuple((r.source, r.index) for r in self.document.pages)
+        self._update_actions()
+
+    def _go_to_key(self, key) -> None:
+        row = self.viewer.editor._row_of(tuple(key))
+        if row >= 0:
+            self.viewer.go_to(row)
+
+    def add_bookmark(self) -> None:
+        if self._current_page < 0:
+            return
+        title, ok = QInputDialog.getText(self, self.tr("Marcador"), self.tr("Título:"), QLineEdit.EchoMode.Normal,
+                                         self.tr("Página {}").format(self._current_page + 1))
+        if not ok or not title.strip():
+            return
+        items = self._current_bookmarks()
+        order = {}
+        for n, r in enumerate(self.document.pages):
+            order.setdefault((r.source, r.index), n)
+        ref = self.document.pages[self._current_page]
+        # Detrás del último marcador que apunte a esta página o a una anterior, a su mismo nivel.
+        at = max((n + 1 for n, b in enumerate(items) if order[b.page] <= self._current_page), default=0)
+        items.insert(at, Bookmark(items[at - 1].level if at else 1, title.strip(), (ref.source, ref.index)))
+        self._bookmarks_edited(items)
+        self.bookmarks.show_bookmarks(items)
 
     def use_tool(self, tool: str) -> None:
         if tool == "image":
@@ -249,11 +377,12 @@ class MainWindow(QMainWindow):
         self.thumbs.select(select or [])
         self._update_actions()
         self._update_status()
+        self._load_bookmarks()
 
     def _update_actions(self) -> None:
         has_pages, has_rows = bool(self.document.pages), bool(self.thumbs.rows())
         for a in (self.a_save, self.a_save_as, self.a_split, self.a_all, self.a_header, self.a_mark,
-                  self.a_export, self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_protect):
+                  self.a_export, self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_protect, self.a_clean):
             a.setEnabled(has_pages)
         for a in (self.a_left, self.a_right, self.a_delete, self.a_dup, self.a_extract):
             a.setEnabled(has_rows)
@@ -262,6 +391,7 @@ class MainWindow(QMainWindow):
             a.setEnabled(label is not None)
             a.setText(f"{verb} {label}" if label else verb)
             a.setIconText(verb)
+        self.a_clean.setChecked(self.document.clean)
         name = os.path.basename(self.path) if self.path else (self.tr("Sin título") if has_pages else "")
         self.setWindowTitle(f"{name}[*]")
         self.setWindowModified(self.document.dirty)
@@ -295,11 +425,14 @@ class MainWindow(QMainWindow):
             return
         self._refresh([r for r in rows if r < len(self.document.pages)])
 
+    _blanks = 0
+
     def insert_blank(self) -> None:
         rows = self.thumbs.rows()
         at = rows[-1] + 1 if rows else len(self.document.pages)
         near = self.document.pages[at - 1].view_size if at else A4
-        self._edit(self.document.insert, at, [PageRef(None, 0, near)], self.tr("insertar página en blanco"))
+        self._blanks += 1
+        self._edit(self.document.insert, at, [PageRef(None, self._blanks, near)], self.tr("insertar página en blanco"))
 
     def edit_header(self) -> None:
         dialog = HeaderDialog(self.document.marks.header, self)
@@ -317,6 +450,7 @@ class MainWindow(QMainWindow):
 
     def _content_changed(self) -> None:
         """Las páginas son las mismas: se conservan la selección y la posición."""
+        self._load_bookmarks()
         self._update_actions()
         self.thumbs.viewport().update()
         self.viewer.refresh()
@@ -471,8 +605,14 @@ class MainWindow(QMainWindow):
 
     def insert_files(self, paths: list[str], at: int) -> None:
         _, refs = self._load_all(paths)
-        if refs:
-            self._edit(self.document.insert, at, refs, self.tr("añadir ficheros"))
+        if not refs:
+            return
+        changes = {}
+        if self.document.bookmarks is not None:  # ya son propios: se les suman los de lo añadido
+            extra = self._try(self.tr("Marcadores"), self.tr("Leyendo marcadores…"), engine.outline, refs,
+                              self.session.sources)
+            changes["bookmarks"] = (*self.document.bookmarks, *(extra or ()))
+        self._refresh(self.document.insert(at, refs, self.tr("añadir ficheros"), **changes))
 
     def _folder(self) -> str:
         return os.path.dirname(self.path) if self.path else self._last_folder
@@ -508,6 +648,9 @@ class MainWindow(QMainWindow):
         untouched = not self.document.undo_label and len(infos) == 1 and len(refs) == len(infos[0].sizes)
         if any(i.signed for i in infos) and not untouched:
             notes.append(self.tr("El PDF original tiene firmas digitales, que dejarán de ser válidas."))
+        if any(e.kind == "redact" for r in refs for e in r.edits):
+            notes.append(self.tr("Lo censurado se eliminará del fichero guardado y no se podrá recuperar de él. "
+                                 "Revisa aparte los marcadores, los adjuntos y los metadatos."))
         return "\n\n".join(notes)
 
     def _confirm_losses(self, refs) -> bool:
@@ -603,7 +746,7 @@ class MainWindow(QMainWindow):
         title = self.tr("Dividir PDF")
         content = self._content()
         pages = content.pages
-        chapters = self._try(title, self.tr("Leyendo marcadores…"), engine.chapters, pages, self.session.sources)
+        chapters = self._try(title, self.tr("Leyendo marcadores…"), engine.chapters, content)
         if chapters is None:
             return
         dialog = SplitDialog(self.stem, len(pages), chapters, self)

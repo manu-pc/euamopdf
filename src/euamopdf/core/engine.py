@@ -10,13 +10,14 @@ import tempfile
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pymupdf
 
+from . import content as original
 from .document import Content, PageRef, Source
-from .edits import TEXT_MARKS, Edit, Field, PageInfo, Protection
+from .edits import TEXT_MARKS, Bookmark, Edit, Field, Link, PageInfo, Protection
 from .marks import PageMarks
 from .progress import report
 
@@ -190,18 +191,56 @@ def text_size(text: str, size: float) -> tuple[float, float]:
     return max(max(font.text_length(x, size) for x in lines), size / 2), len(lines) * size * LINE
 
 
-def _apply_edits(page: pymupdf.Page, edits: Sequence[Edit]) -> None:
+def _back(turn: int, w: float, h: float) -> pymupdf.Matrix:
+    """De la página como se ve a la página sin girar, de tamaño (w, h)."""
+    return {0: pymupdf.Matrix(1, 0, 0, 1, 0, 0), 90: pymupdf.Matrix(0, -1, 1, 0, 0, h),
+            180: pymupdf.Matrix(-1, 0, 0, -1, w, h), 270: pymupdf.Matrix(0, 1, -1, 0, w, 0)}[turn]
+
+
+def _apply_edits(page: pymupdf.Page, edits: Sequence[Edit], where: dict | None = None) -> bool:
+    """`where` da la posición final de cada página, para los enlaces internos.
+    Devuelve True si la censura ha quitado campos de formulario."""
     if not edits:
-        return
+        return False
+    for link in page.get_links():  # antes de quitar el giro: vienen como se ven
+        if any(e.kind == "unlink" and _close(link["from"], e.rects[0]) for e in edits):
+            page.delete_link(link)
+    doc, number = page.parent, page.number
     turn = page.rotation
     size = page.rect.br
     page.set_rotation(0)
     w, h = page.rect.br
-    # De la página como se ve a la página sin girar.
-    back = {0: pymupdf.Matrix(1, 0, 0, 1, 0, 0), 90: pymupdf.Matrix(0, -1, 1, 0, 0, h),
-            180: pymupdf.Matrix(-1, 0, 0, -1, w, h), 270: pymupdf.Matrix(0, 1, -1, 0, w, 0)}[turn]
+    back = _back(turn, w, h)
     assert abs(size.x - (h if turn % 180 else w)) < 0.01
+
+    def place(target: pymupdf.Page, box: pymupdf.Rect, layer: pymupdf.Document, extra: int = 0) -> None:
+        _place(target, box, layer, 0, (turn + extra) % 360)
+
+    # Primero lo que cambia el contenido que ya había, luego lo añadido y la censura, que
+    # también debe alcanzar a los textos y firmas añadidos. Las anotaciones, al final.
+    original.apply_text(page, [e for e in edits if e.kind == "retext"], back, tuple(size), place)
+    page = original.apply_images(page, [e for e in edits if e.kind == "reimage"], back, place)
     page.wrap_contents()
+    _add_edits(page, [e for e in edits if e.kind in ("text", "image")], back, turn, where)
+    fields = False
+    hidden = [r for e in edits if e.kind == "redact" for r in e.rects]
+    if hidden:
+        try:
+            fields = original.redact(page, hidden, back)
+        except original.RedactionError:
+            raise PdfError("No se ha podido eliminar todo el texto de una zona censurada. "
+                           "No se ha guardado nada.") from None
+        page = doc[number]
+    _add_edits(page, [e for e in edits if e.kind in (*TEXT_MARKS, "note", "ink", "link")], back, turn, where)
+    page.set_rotation(turn)
+    return fields
+
+
+def _close(a, b) -> bool:
+    return sum(abs(x - y) for x, y in zip(a, b)) < 4
+
+
+def _add_edits(page: pymupdf.Page, edits: Sequence[Edit], back: pymupdf.Matrix, turn: int, where: dict | None) -> None:
     for e in edits:
         color = _rgb(e.color)
         boxes = [(pymupdf.Rect(r) * back).normalize() for r in e.rects]
@@ -217,6 +256,13 @@ def _apply_edits(page: pymupdf.Page, edits: Sequence[Edit]) -> None:
             annot = page.add_text_annot(boxes[0].tl, e.text, icon="Note")
             annot.set_colors(stroke=color)
             annot.update()
+        elif e.kind == "link":
+            for box in boxes:
+                if e.page is None:
+                    page.insert_link({"kind": pymupdf.LINK_URI, "from": box, "uri": e.text})
+                elif where and e.page in where:
+                    page.insert_link({"kind": pymupdf.LINK_GOTO, "from": box, "page": where[e.page],
+                                      "to": pymupdf.Point(0, 0)})
         elif e.kind == "ink":
             strokes = [[tuple(pymupdf.Point(p) * back) for p in (s if len(s) > 1 else s * 2)] for s in e.strokes]
             annot = page.add_ink_annot(strokes)
@@ -241,7 +287,6 @@ def _apply_edits(page: pymupdf.Page, edits: Sequence[Edit]) -> None:
                     writer.write_text(sheet, color=color)
                     layer.subset_fonts()
                 _place(page, boxes[0], layer, 0, total)
-    page.set_rotation(turn)
 
 
 def _quad(r, back: pymupdf.Matrix) -> pymupdf.Quad:
@@ -291,7 +336,42 @@ def page_info(source: Source, index: int) -> PageInfo:
             editable=kind == "combo" and bool(flags & pymupdf.PDF_CH_FIELD_IS_EDIT),
             max_length=w.text_maxlen or 0 if kind == "text" else 0))
     notes = tuple((seen(a.rect), a.info["content"]) for a in page.annots() if a.info.get("content"))
-    return PageInfo(words, tuple(fields), notes)
+    count = len(page.parent)
+    # Al revés que el texto y los campos, los enlaces ya vienen girados.
+    links = tuple(Link(tuple(x["from"]), x.get("uri", "") if x["kind"] == pymupdf.LINK_URI else "",
+                       x.get("page", -1) if x["kind"] in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED) else -1)
+                  for x in page.get_links())
+    return PageInfo(words, tuple(fields), notes, original.text_lines(page, m), original.image_boxes(page, m),
+                    tuple(x for x in links if x.uri or 0 <= x.page < count))
+
+
+def substitutes(source: Source, index: int, edit: Edit) -> list[str]:
+    """Fuentes parecidas que habrá que usar porque a la del PDF le faltan letras."""
+    page = _cached(source)[index]
+    plan = original.plan_text(page, edit, page.rotation_matrix)
+    if plan is None:
+        raise PdfError("No se puede cambiar esta línea.")
+    return plan[2]
+
+
+def save_image(source: Source, index: int, box: tuple, target: str) -> None:
+    """Guarda en PNG la imagen original que ocupa `box`, con su transparencia."""
+    page = _cached(source)[index]
+    for info in page.get_image_info(xrefs=True):
+        if info["xref"] and _close((pymupdf.Rect(info["bbox"]) * page.rotation_matrix).normalize(), box):
+            doc = page.parent
+            pix = pymupdf.Pixmap(doc, info["xref"])
+            if pix.colorspace is None or pix.colorspace.n > 3:
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            kind, mask = doc.xref_get_key(info["xref"], "SMask")
+            if kind == "xref":
+                alpha = pymupdf.Pixmap(doc, int(mask.split()[0]))
+                if (alpha.width, alpha.height) == (pix.width, pix.height):
+                    pix = pymupdf.Pixmap(pymupdf.Pixmap(pix, 0) if pix.alpha else pix, alpha)
+            with atomic_output(target) as tmp:
+                pix.save(tmp, "png")
+            return
+    raise PdfError("No se encuentra la imagen.")
 
 
 def _fill(page: pymupdf.Page, values: dict[str, str]) -> None:
@@ -325,56 +405,69 @@ def _fill(page: pymupdf.Page, values: dict[str, str]) -> None:
                 w.update()
 
 
-def _toc(refs: list[PageRef], sources: dict[int, Source]) -> list[list]:
-    """Marcadores de los orígenes, con las páginas en su nueva posición."""
-    first: dict[tuple[int, int], int] = {}
-    used: list[int] = []
-    for pos, r in enumerate(refs):
-        if r.source is None:
-            continue
-        first.setdefault((r.source, r.index), pos)
-        if r.source not in used:
-            used.append(r.source)
-    result: list[list] = []
+def outline(refs: Sequence[PageRef], sources: dict[int, Source]) -> list[Bookmark]:
+    """Marcadores de los PDF de origen que apuntan a páginas del documento."""
+    first = _positions(refs)
+    used = list(dict.fromkeys(r.source for r in refs if r.source is not None))
+    result: list[Bookmark] = []
     for sid in used:
         with _open(sources[sid].path, sources[sid].password) as doc:
             entries = doc.get_toc(simple=False)
         base = 0
         if len(used) > 1:
-            start = min(p for (s, _), p in first.items() if s == sid)
-            result.append([1, Path(sources[sid].name).stem, start + 1])
+            start = min((p, key) for key, p in first.items() if key[0] == sid)[1]
+            result.append(Bookmark(1, Path(sources[sid].name).stem, start))
             base = 1
-        parents: list[int] = []  # niveles originales de los antecesores conservados
         for level, title, page, dest in entries:
-            pos = first.get((sid, page - 1))
-            if pos is None:
-                continue
-            while parents and parents[-1] >= level:
-                parents.pop()
-            parents.append(level)
-            item = [base + len(parents), title, pos + 1]
-            if dest.get("to") is not None:
-                item.append({"kind": pymupdf.LINK_GOTO, "to": dest["to"], "zoom": dest.get("zoom", 0)})
-            result.append(item)
-    return result
+            if (sid, page - 1) in first:
+                to = dest.get("to")
+                result.append(Bookmark(base + level, title, (sid, page - 1), to.y if to is not None else None))
+    return _levelled(result)
 
 
-def chapters(refs: list[PageRef], sources: dict[int, Source]) -> list[tuple[str, list[int]]]:
+def _positions(refs: Sequence[PageRef]) -> dict[tuple[int | None, int], int]:
+    first: dict[tuple[int | None, int], int] = {}
+    for pos, r in enumerate(refs):
+        first.setdefault((r.source, r.index), pos)
+    return first
+
+
+def _levelled(items: list[Bookmark]) -> list[Bookmark]:
+    """Cierra los huecos de nivel que dejan los marcadores eliminados."""
+    out, parents = [], []
+    for b in items:
+        while parents and parents[-1] >= b.level:
+            parents.pop()
+        parents.append(b.level)
+        out.append(replace(b, level=len(parents)))
+    return out
+
+
+def _toc(content: Content) -> list[list]:
+    first = _positions(content.pages)
+    marks = outline(content.pages, content.sources) if content.bookmarks is None else \
+        _levelled([b for b in content.bookmarks if b.page in first])
+    return [[b.level, b.title, first[b.page] + 1,
+             {"kind": pymupdf.LINK_GOTO, "to": pymupdf.Point(0, b.top or 0), "zoom": 0}] for b in marks]
+
+
+def chapters(content: Content) -> list[tuple[str, list[int]]]:
     """Divide por marcadores de primer nivel. Lo anterior al primero va en su propio grupo."""
     starts: dict[int, str] = {}
-    for item in _toc(refs, sources):
+    for item in _toc(content):
         if item[0] == 1:
             starts.setdefault(item[2] - 1, item[1])
     if not starts:
         return []
     starts.setdefault(0, "Inicio")
     cuts = sorted(starts)
-    return [(starts[a], list(range(a, b))) for a, b in zip(cuts, cuts[1:] + [len(refs)])]
+    return [(starts[a], list(range(a, b))) for a, b in zip(cuts, cuts[1:] + [len(content.pages)])]
 
 
 def _is_untouched(content: Content) -> bool:
     refs, sources = content.pages, content.sources
-    if any(content.marks) or content.values or content.protection:
+    if any(content.marks) or content.values or content.protection or content.clean \
+            or content.bookmarks is not None:
         return False
     ids = {r.source for r in refs}
     if len(ids) != 1 or None in ids:
@@ -407,6 +500,18 @@ def _select(doc: pymupdf.Document, order: list[int]) -> None:
             doc.xref_set_key(root, key, pymupdf.get_pdf_str(value) if kind == "string" else value)
     # select descarta el formulario; los campos siguen en las páginas y basta con
     # volver a enlazar los que quedan (así no reaparecen los de páginas eliminadas).
+    form = doc.get_new_xref()
+    doc.update_object(form, "<<>>")
+    for key, (kind, value) in acro.items():
+        if kind != "null":
+            doc.xref_set_key(form, key, pymupdf.get_pdf_str(value) if kind == "string" else value)
+    doc.xref_set_key(root, "AcroForm", f"{form} 0 R")
+    _link_fields(doc)
+
+
+def _link_fields(doc: pymupdf.Document) -> None:
+    """Pone en el formulario los campos que hay en las páginas, y ninguno más."""
+    root = doc.pdf_catalog()
     fields: dict[int, None] = {}
     for page in doc:
         for xref, kind, _ in page.annot_xrefs():
@@ -419,13 +524,20 @@ def _select(doc: pymupdf.Document, order: list[int]) -> None:
                 xref = int(parent.split()[0])
             fields[xref] = None
     if fields:
-        form = doc.get_new_xref()
-        doc.update_object(form, "<<>>")
-        for key, (kind, value) in acro.items():
-            if kind != "null":
-                doc.xref_set_key(form, key, pymupdf.get_pdf_str(value) if kind == "string" else value)
+        form = int(doc.xref_get_key(root, "AcroForm")[1].split()[0])  # _select lo deja siempre indirecto
         doc.xref_set_key(form, "Fields", "[" + " ".join(f"{x} 0 R" for x in fields) + "]")
-        doc.xref_set_key(root, "AcroForm", f"{form} 0 R")
+    else:
+        doc.xref_set_key(root, "AcroForm", "null")
+
+
+def _clean(doc: pymupdf.Document) -> None:
+    """Título, autor, programas, fechas, XMP y datos privados de otros programas."""
+    doc.set_metadata({})
+    doc.del_xml_metadata()
+    for xref in [doc.pdf_catalog(), *(p.xref for p in doc)]:
+        for key in ("PieceInfo", "Metadata", "LastModified", "Thumb"):
+            if doc.xref_get_key(xref, key)[0] != "null":
+                doc.xref_set_key(xref, key, "null")
 
 
 def _compose(content: Content, out: str) -> None:
@@ -469,14 +581,23 @@ def _compose(content: Content, out: str) -> None:
             physical[pos] = len(doc) - 1
 
     _select(doc, physical)
+    where, fields_gone = _positions(refs), False
     for pos, r in enumerate(refs):
         if r.edits:
-            _apply_edits(doc[pos], r.edits)
+            fields_gone |= _apply_edits(doc[pos], r.edits, where)
         if r.rotation:
             page = doc[pos]
             page.set_rotation((page.rotation + r.rotation) % 360)
     _apply_marks(doc, content.marks)
-    doc.set_toc(_toc(refs, sources))
+    if fields_gone:
+        _link_fields(doc)
+    if any(e.kind == "redact" for r in refs for e in r.edits):
+        # La estructura de accesibilidad puede repetir el texto censurado.
+        for key in ("StructTreeRoot", "MarkInfo"):
+            doc.xref_set_key(doc.pdf_catalog(), key, "null")
+    doc.set_toc(_toc(content))
+    if content.clean:
+        _clean(doc)
     # garbage=3 retira de verdad el contenido de las páginas eliminadas.
     doc.save(out, garbage=3, deflate=True, **encryption(content.protection))
     doc.close()

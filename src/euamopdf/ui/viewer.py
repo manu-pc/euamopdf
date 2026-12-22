@@ -141,7 +141,7 @@ class Viewer(QAbstractScrollArea):
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self.editor.press(event.position())
+            self.editor.press(event.position(), bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
 
     def mouseMoveEvent(self, event) -> None:
         if event.buttons() & Qt.MouseButton.LeftButton:
@@ -153,6 +153,9 @@ class Viewer(QAbstractScrollArea):
 
     def mouseDoubleClickEvent(self, event) -> None:
         self.editor.double_click(event.position())
+
+    def contextMenuEvent(self, event) -> None:
+        self.editor.context_menu(QPointF(event.pos()), event.globalPos())
 
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):

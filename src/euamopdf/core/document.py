@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
-from .edits import Edit, Protection
+from .edits import Bookmark, Edit, Protection
 from .marks import HeaderFooter, Marks, PageMarks, Watermark, resolve, resolve_all
 
 
@@ -28,7 +28,7 @@ class PageRef:
     """Página `index` del origen `source`, o página en blanco si `source` es None."""
 
     source: int | None
-    index: int
+    index: int  # en las páginas en blanco, un número que las distingue
     size: tuple[float, float]  # tal como se ve en el origen, en puntos
     rotation: int = 0  # giro añadido, sentido horario
     edits: tuple[Edit, ...] = ()
@@ -48,6 +48,8 @@ class State(NamedTuple):
     marks: Marks = Marks()
     values: Values = ()  # lo rellenado en formularios
     protection: Protection | None = None
+    bookmarks: tuple[Bookmark, ...] | None = None  # None: los de los PDF de origen
+    clean: bool = False  # quitar metadatos al guardar
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,8 @@ class Content:
     marks: tuple[PageMarks, ...] = ()  # una entrada por página, o vacío
     values: Values = ()
     protection: Protection | None = field(default=None, repr=False)
+    bookmarks: tuple[Bookmark, ...] | None = None
+    clean: bool = False
 
     def subset(self, rows: Iterable[int]) -> Content:
         rows = list(rows)
@@ -87,12 +91,26 @@ class Document:
     def protection(self) -> Protection | None:
         return self._state.protection
 
+    @property
+    def bookmarks(self) -> tuple[Bookmark, ...] | None:
+        return self._state.bookmarks
+
+    @property
+    def clean(self) -> bool:
+        return self._state.clean
+
+    def set_bookmarks(self, bookmarks: Iterable[Bookmark]) -> None:
+        self._set("marcadores", bookmarks=tuple(bookmarks))
+
+    def set_clean(self, clean: bool) -> None:
+        self._set("metadatos", clean=clean)
+
     def source_values(self, source: int | None) -> tuple[tuple[str, str], ...]:
         return tuple((name, v) for (sid, name), v in self._state.values if sid == source)
 
     def content(self, sources: dict[int, Source]) -> Content:
         return Content(self.pages, sources, tuple(resolve_all(self.marks, len(self.pages))),
-                       self._state.values, self.protection)
+                       self._state.values, self.protection, self.bookmarks, self.clean)
 
     def page_marks(self, row: int) -> PageMarks:
         return resolve(self.marks, row, len(self.pages))
@@ -160,16 +178,21 @@ class Document:
         self._set_edits(row, (*self.pages[row].edits, edit), label)
         return len(self.pages[row].edits) - 1
 
+    def replace_edits(self, row: int, drop: int | None, new: Iterable[Edit], label: str) -> None:
+        """Quita la anotación `drop` y añade `new`, en un solo paso."""
+        old = self.pages[row].edits
+        self._set_edits(row, (*(e for i, e in enumerate(old) if i != drop), *new), label)
+
     def change_edit(self, row: int, i: int, edit: Edit | None) -> None:
         """Sustituye la anotación `i`, o la borra si `edit` es None."""
         old = self.pages[row].edits
         self._set_edits(row, old[:i] + ((edit,) if edit else ()) + old[i + 1:],
                         "cambiar anotación" if edit else "borrar anotación")
 
-    def insert(self, at: int, refs: Iterable[PageRef], label: str = "insertar páginas") -> list[int]:
+    def insert(self, at: int, refs: Iterable[PageRef], label: str = "insertar páginas", **changes) -> list[int]:
         refs = tuple(refs)
         at = max(0, min(at, len(self.pages)))
-        self._set(label, self.pages[:at] + refs + self.pages[at:])
+        self._set(label, self.pages[:at] + refs + self.pages[at:], **changes)
         return list(range(at, at + len(refs)))
 
     def move(self, rows: Iterable[int], at: int) -> list[int]:

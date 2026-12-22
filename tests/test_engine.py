@@ -73,7 +73,7 @@ def test_toc_follows_pages(make_pdf, srcs, tmp_path):
     build(a + b, srcs.map, out)
     with pymupdf.open(out) as d:
         assert d.get_toc()[0] == [1, "a", 1] and d.get_toc()[1] == [2, "Uno", 1] and d.get_toc()[-1] == [1, "b", 5]
-    assert engine.chapters(a, srcs.map) == [("Uno", [0, 1]), ("Dos", [2, 3])]
+    assert engine.chapters(Content(tuple(a), srcs.map)) == [("Uno", [0, 1]), ("Dos", [2, 3])]
 
 
 def test_internal_links_survive(make_pdf, srcs, tmp_path):

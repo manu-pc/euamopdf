@@ -7,10 +7,11 @@ requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"
 dependencies = [
     "pillow>=12",
+    "fonttools>=4.60",
     "python-docx>=1.2",
     "pdf2docx>=0.5.13",
     "pikepdf>=10.18.5",
-    "pymupdf>=2.3",
+    "pymupdf>=1.28,<2",  # la 2.x descoloca el texto que sigue a lo censurado
     "pyside6-essentials>=6.12.1",
 ]
 

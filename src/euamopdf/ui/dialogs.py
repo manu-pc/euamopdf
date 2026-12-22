@@ -118,6 +118,46 @@ class WatermarkDialog(_Dialog):
                          self.diagonal.isChecked())
 
 
+class LinkDialog(_Dialog):
+    def __init__(self, count: int, uri: str = "", page: int = -1, existing: bool = False, parent=None):
+        super().__init__(self.tr("Enlace"), parent, remove=existing)
+        self.to_uri = QRadioButton(self.tr("Dirección web o de correo:"), checked=page < 0)
+        self.uri = QLineEdit(uri, placeholderText="https://…")
+        self.uri.setMinimumWidth(280)
+        self.to_page = QRadioButton(self.tr("Página de este documento:"), checked=page >= 0)
+        self.page = QSpinBox(minimum=1, maximum=max(1, count), value=page + 1 if page >= 0 else 1)
+        self.uri.textEdited.connect(lambda: self.to_uri.setChecked(True))
+        self.page.valueChanged.connect(lambda: self.to_page.setChecked(True))
+        self.form.addRow(self.to_uri, self.uri)
+        self.form.addRow(self.to_page, self.page)
+        self.error = QLabel()
+        self.error.setStyleSheet("color: #b00020")
+        self.form.addRow(self.error)
+
+    def accept(self) -> None:
+        if self.to_uri.isChecked() and not clean_uri(self.uri.text()):
+            self.error.setText(self.tr("Escribe una dirección http, https o de correo."))
+            return
+        super().accept()
+
+    def value(self) -> tuple[str, int]:
+        """(dirección, -1) o ("", fila de la página)."""
+        return (clean_uri(self.uri.text()), -1) if self.to_uri.isChecked() else ("", self.page.value() - 1)
+
+
+def clean_uri(text: str) -> str:
+    """Dirección completa, o vacío si no es de un tipo inofensivo."""
+    text = text.strip()
+    if not text or any(c.isspace() for c in text):
+        return ""
+    scheme, sep, rest = text.partition(":")
+    if sep and scheme.lower() in ("http", "https", "mailto"):
+        return text if rest.strip("/") else ""
+    if sep and not rest.split("/")[0].isdigit():  # javascript:, file:... pero sí «servidor:8080»
+        return ""
+    return f"mailto:{text}" if "@" in text and "/" not in text else f"https://{text}"
+
+
 class ImagesDialog(_Dialog):
     def __init__(self, count: int, selected: list[int], parent=None):
         super().__init__(self.tr("Exportar como imágenes"), parent, ok=self.tr("Elegir carpeta…"))
