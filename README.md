@@ -6,8 +6,10 @@ En desarrollo. Por ahora permite:
 
 - ver, combinar, dividir, reordenar, girar, duplicar, eliminar y extraer páginas;
 - numerar páginas, poner encabezado y pie, y marca de agua;
+- rellenar formularios, resaltar, subrayar, tachar, poner notas, escribir, dibujar y firmar con una imagen;
+- proteger con contraseña;
 - abrir imágenes y documentos de oficina (estos, con LibreOffice instalado) como PDF;
-- exportar a imágenes, a Word y a PDF comprimido.
+- exportar a imágenes, a Word y a PDF comprimido o aplanado.
 
 El resto del plan está en [PLAN.md](PLAN.md).
 

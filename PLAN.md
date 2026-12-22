@@ -1,6 +1,6 @@
 # Plan: app de escritorio offline para PDF
 
-Estado (2026-12-22): fases 0, 1 y 2 hechas. Resultados en las secciones 8 a 10.
+Estado (2026-12-22): fases 0 a 3 hechas. Resultados en las secciones 8 a 11.
 
 ## 1. Principios
 
@@ -38,14 +38,15 @@ src/euamopdf/
   core/          sin Qt
     document.py    lista de páginas, deshacer/rehacer, rangos
     marks.py       numeración, encabezado y pie, marca de agua
-    engine.py      PyMuPDF: abrir, dibujar, componer, dividir, guardar
+    edits.py       anotaciones, campos y contraseñas; coordenadas
+    engine.py      PyMuPDF: abrir, dibujar, rellenar, anotar, componer, guardar
     convert.py     imágenes, Office, Word, compresión
     progress.py    avance de la tarea en curso
   session.py     copias privadas de los PDF abiertos
   workers.py     procesos aparte para el motor
   ui/            ventana, miniaturas, visor, cola de render
 tests/
-(fases siguientes: core/forms, ocr, sign; cli.py)
+(fases siguientes: core/ocr, sign; cli.py)
 ```
 
 Decisiones clave:
@@ -145,3 +146,12 @@ Consecuencias para el diseño:
 - **PDF → DOCX:** recupera listas y títulos, incluye anotaciones y campos, y avisa si falta texto. Siguen fallando las tablas complejas (anchos de columna) y las figuras hechas con recuadros.
 - **Compresión:** propia (`convert._shrink_images`). `Document.rewrite_images` de PyMuPDF aumentaba el tamaño de un PDF real de 3,4 a 4,6 MB.
 - **Pendiente:** marca de agua con imagen, texto/Markdown, tablas → CSV, extraer imágenes incrustadas.
+
+## 11. Resultados de la fase 3
+
+- **Anotaciones y campos** viajan con la página y se deshacen como todo lo demás. La vista previa usa el mismo código que el guardado; las pruebas comparan ambos con todos los giros.
+- **Comprobado con Poppler** (el motor de Okular y Evince): se ve igual que en la app. Falta mirarlo en Firefox y Acrobat.
+- Textos y firmas se escriben como contenido de la página; el resto, como anotaciones estándar que otros programas pueden editar.
+- **Contraseñas:** AES-256. Un PDF abierto con contraseña la conserva al guardarlo.
+- **Límites:** no se ejecuta el JavaScript de los formularios (sumas automáticas, formatos) ni se admite XFA dinámico. Las anotaciones que ya traía el PDF se ven, pero no se pueden cambiar ni borrar.
+- **Pendiente:** formas, importar/exportar datos de formularios, crear campos (fase 5).

@@ -64,13 +64,15 @@ class PageDelegate(QStyledItemDelegate):
         page.moveCenter(QRect(option.rect.x(), option.rect.y() + 8, CELL.width(), BOX.height()).center())
         p.fillRect(page, Qt.GlobalColor.white)
         ratio = p.device().devicePixelRatioF()
-        pix = self._renderer.get(ref, scale * ratio)
+        document = index.model().document
+        values = document.source_values(ref.source)
+        pix = self._renderer.get(ref, scale * ratio, values)
         if pix:
             p.drawPixmap(page, pix)
-        elif self._renderer.failed(ref, scale * ratio):
+        elif self._renderer.failed(ref, scale * ratio, values):
             p.setPen(QColor("#b00020"))
             p.drawText(page, Qt.AlignmentFlag.AlignCenter, self.tr("ilegible"))
-        layer = self._renderer.get_marks(ref, index.model().document.page_marks(index.row()), scale * ratio)
+        layer = self._renderer.get_marks(ref, document.page_marks(index.row()), scale * ratio)
         if layer:
             p.drawPixmap(page, layer)
         p.setPen(QColor(0, 0, 0, 70))

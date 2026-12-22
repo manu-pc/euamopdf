@@ -7,17 +7,19 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QIcon, QKeySequence
-from PySide6.QtWidgets import (QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
+from PySide6.QtWidgets import (QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QSplitter, QStackedWidget, QStyle, QToolButton)
 
 from ..core import convert, engine
-from ..core.document import Document, PageRef
-from ..core.marks import resolve_all
+from ..core.document import Content, Document, PageRef
+from ..core.edits import Protection
 from ..session import Session
 from ..workers import Worker
-from .dialogs import ChoiceDialog, HeaderDialog, ImagesDialog, WatermarkDialog
+from .dialogs import ChoiceDialog, ColorButton, HeaderDialog, ImagesDialog, ProtectDialog, WatermarkDialog
+from .editing import SELECT
 from .render import Renderer
+from .signature import SignatureDialog
 from .split_dialog import SplitDialog
 from .thumbs import OPENABLE, PageModel, ThumbView
 from .viewer import Viewer
@@ -74,6 +76,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self._page_label)
         self.statusBar().addPermanentWidget(self._zoom_label)
         self._make_actions()
+        self._make_tools()
 
         self.thumbs.moved.connect(lambda rows, at: self._edit(self.document.move, rows, at))
         self.thumbs.files_dropped.connect(self.insert_files)
@@ -121,6 +124,12 @@ class MainWindow(QMainWindow):
                            "Ctrl+Right", "object-rotate-right")
         self.a_delete = act(t("Eliminar"), lambda: self._on_rows(self.document.delete), K.Delete,
                             "edit-delete", S.SP_TrashIcon)
+        # Suprimir solo borra páginas con el foco en las miniaturas; en el visor, anotaciones.
+        self.a_delete.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.thumbs.addAction(self.a_delete)
+        self.a_copy = act(t("Copiar texto"), self.viewer.editor.copy, K.Copy, "edit-copy")
+        self.a_protect = act(t("Proteger con contraseña…"), self.protect, None, "dialog-password")
+        self.a_flat = act(t("PDF aplanado…"), self.export_flat)
         self.a_dup = act(t("Duplicar"), lambda: self._on_rows(self.document.duplicate), "Ctrl+D")
         self.a_blank = act(t("Insertar página en blanco"), self.insert_blank, "Ctrl+B")
         self.a_in = act(t("Acercar"), lambda: self.viewer.set_zoom(self.viewer.zoom * 1.2),
@@ -143,16 +152,18 @@ class MainWindow(QMainWindow):
 
         bar = self.menuBar()
         self._export_menu = QMenu(t("E&xportar"), self)
-        fill(self._export_menu, [self.a_images, self.a_docx, self.a_compress])
+        fill(self._export_menu, [self.a_images, self.a_docx, self.a_compress, self.a_flat])
         self.a_export = self._export_menu.menuAction()
         icon = QIcon.fromTheme("document-send")
         self.a_export.setIcon(icon if not icon.isNull() else self.style().standardIcon(S.SP_ArrowUp))
         self.a_export.setIconText(t("Exportar"))
         fill(bar.addMenu(t("&Archivo")), [self.a_open, self.a_add, None, self.a_save, self.a_save_as,
-                                          self.a_export, None, self.a_extract, self.a_split, None, self.a_quit])
-        fill(bar.addMenu(t("&Editar")), [self.a_undo, self.a_redo, None, self.a_all])
+                                          self.a_export, self.a_protect, None, self.a_extract, self.a_split, None, self.a_quit])
+        fill(bar.addMenu(t("&Editar")), [self.a_undo, self.a_redo, None, self.a_copy, self.a_all])
         page_items = [self.a_left, self.a_right, None, self.a_dup, self.a_blank, self.a_delete, None, self.a_extract]
+        self._annotate_menu = QMenu(t("A&notar"), self)
         self._page_menu = fill(bar.addMenu(t("&Páginas")), page_items)
+        bar.addMenu(self._annotate_menu)
         fill(bar.addMenu(t("&Marcas")), [self.a_header, self.a_mark])
         fill(bar.addMenu(t("&Ver")), [self.a_in, self.a_out, self.a_real, self.a_fit])
         tools = self.addToolBar(t("Principal"))
@@ -170,8 +181,68 @@ class MainWindow(QMainWindow):
             tools.addAction(a) if a else tools.addSeparator()
         tools.widgetForAction(self.a_export).setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
 
+    def _make_tools(self) -> None:
+        """Barra de anotaciones: herramientas excluyentes, color y tamaño del texto."""
+        editor, t = self.viewer.editor, self.tr
+        self.addToolBarBreak()
+        bar = self.addToolBar(t("Anotar"))
+        bar.setMovable(False)
+        self._tools = {}
+        group = QActionGroup(self)
+        for tool, text, key in ((SELECT, t("Seleccionar"), ""), ("highlight", t("Resaltar"), "Ctrl+H"),
+                                ("underline", t("Subrayar"), "Ctrl+U"), ("strikeout", t("Tachar"), ""),
+                                ("note", t("Nota"), ""), ("text", t("Escribir"), "Ctrl+T"),
+                                ("ink", t("Dibujar"), ""), ("image", t("Firma"), "")):
+            a = QAction(text, self, checkable=True, checked=tool == SELECT)
+            if key:
+                a.setShortcut(QKeySequence(key))
+            a.triggered.connect(lambda _=False, tool=tool: self.use_tool(tool))
+            group.addAction(a)
+            bar.addAction(a)
+            self._annotate_menu.addAction(a)
+            self._tools[tool] = a
+        bar.addSeparator()
+        self._color = ColorButton("#000000")
+        self._color.setToolTip(t("Color"))
+        self._color.picked.connect(editor.recolor)
+        self._size = QDoubleSpinBox(minimum=4, maximum=144, value=editor.text_size, decimals=1, suffix=" pt")
+        self._size.setToolTip(t("Tamaño del texto"))
+        self._size.valueChanged.connect(editor.resize_text)
+        bar.addWidget(self._color)
+        bar.addWidget(self._size)
+        editor.tool_finished.connect(lambda: self._tools[SELECT].trigger())
+        editor.changed.connect(self._content_changed)
+        editor.selection_changed.connect(self._sync_tools)
+
+    def use_tool(self, tool: str) -> None:
+        if tool == "image":
+            dialog = SignatureDialog(self._folder(), self)
+            if not dialog.exec():
+                self._tools[SELECT].trigger()
+                return
+            path = self.session.new_path(".png")
+            dialog.image.save(path)
+            self.viewer.editor.image = path, dialog.image.width() / dialog.image.height()
+            self.statusBar().showMessage(self.tr("Haz clic donde quieras colocar la firma"), 6000)
+        self.viewer.editor.set_tool(tool)
+        self._sync_tools()
+
+    def _sync_tools(self) -> None:
+        editor = self.viewer.editor
+        color, edit = editor.current_color(), editor.selected_edit()
+        self._color.setEnabled(color is not None)
+        if color:
+            self._color.show_color(color)
+        text = edit.kind == "text" if edit else editor.tool == "text"
+        self._size.setEnabled(text)
+        if edit and text:
+            self._size.blockSignals(True)
+            self._size.setValue(edit.size)
+            self._size.blockSignals(False)
+
     # --- estado de la ventana -------------------------------------------------
     def _refresh(self, select: list[int] | None = None) -> None:
+        self.viewer.editor.clear()
         self.model.reset(self.document)
         self.viewer.set_document(self.document)
         self.stack.setCurrentIndex(1 if self.document.pages or self.document.undo_label else 0)
@@ -182,7 +253,7 @@ class MainWindow(QMainWindow):
     def _update_actions(self) -> None:
         has_pages, has_rows = bool(self.document.pages), bool(self.thumbs.rows())
         for a in (self.a_save, self.a_save_as, self.a_split, self.a_all, self.a_header, self.a_mark,
-                  self.a_export, self.a_images, self.a_docx, self.a_compress):
+                  self.a_export, self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_protect):
             a.setEnabled(has_pages)
         for a in (self.a_left, self.a_right, self.a_delete, self.a_dup, self.a_extract):
             a.setEnabled(has_rows)
@@ -205,6 +276,7 @@ class MainWindow(QMainWindow):
         self._zoom_label.setText(f"{self.viewer.zoom:.0%}" if n else "")
 
     def _edit(self, operation, *args) -> None:
+        self.viewer.editor.finish()
         self._refresh(operation(*args))
 
     def _on_rows(self, operation, *args) -> None:
@@ -213,8 +285,14 @@ class MainWindow(QMainWindow):
             self._edit(operation, rows, *args)
 
     def _history(self, step) -> None:
-        rows = self.thumbs.rows()
+        self.viewer.editor.finish()
+        rows, pages = self.thumbs.rows(), self.document.pages
         step()
+        now = self.document.pages
+        if [(p.source, p.index, p.rotation) for p in pages] == [(p.source, p.index, p.rotation) for p in now]:
+            self.viewer.editor.clear()
+            self._content_changed()
+            return
         self._refresh([r for r in rows if r < len(self.document.pages)])
 
     def insert_blank(self) -> None:
@@ -234,11 +312,21 @@ class MainWindow(QMainWindow):
             self._change_marks(self.document.set_watermark, dialog.value())
 
     def _change_marks(self, setter, value) -> None:
-        """Las páginas no cambian: se conservan la selección y la posición."""
         setter(value)
+        self._content_changed()
+
+    def _content_changed(self) -> None:
+        """Las páginas son las mismas: se conservan la selección y la posición."""
         self._update_actions()
         self.thumbs.viewport().update()
-        self.viewer.viewport().update()
+        self.viewer.refresh()
+
+    def protect(self) -> None:
+        dialog = ProtectDialog(self.document.protection, self)
+        if dialog.exec():
+            self._change_marks(self.document.set_protection, dialog.value())
+            self.statusBar().showMessage(self.tr("Se aplicará al guardar") if dialog.value()
+                                         else self.tr("Sin contraseña"), 5000)
 
     # --- trabajos en segundo plano ----------------------------------------------
     def _run(self, text: str, fn, *args, folder: str = ""):
@@ -367,7 +455,9 @@ class MainWindow(QMainWindow):
         opened, refs = self._load_all(paths)
         if not refs:
             return
-        self.document = Document(refs)
+        # Un PDF que pedía contraseña la conserva al guardarlo, salvo que se quite.
+        password = self.session.sources[refs[0].source].password if len(opened) == 1 else ""
+        self.document = Document(refs, Protection(password) if password else None)
         self.stem = Path(opened[0]).stem
         self.path = None
         if len(opened) == 1 and opened[0].lower().endswith(".pdf"):
@@ -413,8 +503,8 @@ class MainWindow(QMainWindow):
         """Avisa de lo que el fichero nuevo no va a conservar."""
         infos = [self.session.infos[s] for s in {r.source for r in refs} if s is not None]
         notes = []
-        if any(i.encrypted for i in infos):
-            notes.append(self.tr("El PDF original está protegido y la copia se guardará sin contraseña ni restricciones."))
+        if any(i.encrypted for i in infos) and not self.document.protection:
+            notes.append(self.tr("El PDF original está protegido y se guardará sin contraseña ni restricciones."))
         untouched = not self.document.undo_label and len(infos) == 1 and len(refs) == len(infos[0].sizes)
         if any(i.signed for i in infos) and not untouched:
             notes.append(self.tr("El PDF original tiene firmas digitales, que dejarán de ser válidas."))
@@ -440,18 +530,18 @@ class MainWindow(QMainWindow):
         self._last_folder = os.path.dirname(path)
         return path
 
-    def _content(self, rows: list[int] | None = None):
-        """(páginas, marcas) de las filas dadas, o de todas."""
-        pages, marks = self.document.pages, resolve_all(self.document.marks, len(self.document.pages))
-        rows = range(len(pages)) if rows is None else rows
-        return [pages[r] for r in rows], [marks[r] for r in rows]
+    def _content(self, rows: list[int] | None = None) -> Content:
+        """Lo que hay que escribir, incluido lo que se esté tecleando ahora mismo."""
+        self.viewer.editor.finish()
+        content = self.document.content(self.session.sources)
+        return content if rows is None else content.subset(rows)
 
     def _write(self, path: str, rows: list[int] | None = None) -> bool:
-        refs, marks = self._content(rows)
-        if not self._confirm_losses(refs):
+        content = self._content(rows)
+        if not self._confirm_losses(content.pages):
             return False
         try:
-            self._run(self.tr("Guardando…"), engine.build, refs, self.session.sources, path, marks,
+            self._run(self.tr("Guardando…"), engine.build, content, path,
                       folder=os.path.dirname(os.path.realpath(path)))
         except Cancelled:
             return False
@@ -465,6 +555,7 @@ class MainWindow(QMainWindow):
 
     def save(self) -> bool:
         """La primera vez pregunta antes de pisar el original."""
+        self.viewer.editor.finish()
         if not self.document.pages:
             return False
         if self.path and not self.document.dirty:
@@ -510,7 +601,8 @@ class MainWindow(QMainWindow):
 
     def split(self) -> None:
         title = self.tr("Dividir PDF")
-        pages, marks = self._content()
+        content = self._content()
+        pages = content.pages
         chapters = self._try(title, self.tr("Leyendo marcadores…"), engine.chapters, pages, self.session.sources)
         if chapters is None:
             return
@@ -520,8 +612,7 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, self.tr("Carpeta de destino"), self._folder())
         if not folder or not self._confirm_losses(pages):
             return
-        files = self._try(title, self.tr("Dividiendo…"), engine.split, pages, self.session.sources, folder,
-                          dialog.parts, marks, folder=folder)
+        files = self._try(title, self.tr("Dividiendo…"), engine.split, content, folder, dialog.parts, folder=folder)
         if files:
             QMessageBox.information(self, title, self.tr("Creados {} ficheros en {}").format(len(files), folder))
 
@@ -535,19 +626,18 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, self.tr("Carpeta de destino"), self._folder())
         if not folder:
             return
-        refs, marks = self._content(dialog.rows)
+        content = self._content(dialog.rows)
         names = [f"{self.stem} {r + 1:0{len(str(count))}}" for r in dialog.rows]
-        files = self._try(title, self.tr("Exportando imágenes…"), convert.to_images, refs, self.session.sources,
-                          folder, marks, names, dialog.fmt.currentData(), dialog.dpi.value(), folder=folder)
+        files = self._try(title, self.tr("Exportando imágenes…"), convert.to_images, content, folder, names,
+                          dialog.fmt.currentData(), dialog.dpi.value(), folder=folder)
         if files:
             QMessageBox.information(self, title, self.tr("Creados {} ficheros en {}").format(len(files), folder))
 
-    def _export_file(self, title: str, name: str, ext: str, text: str, fn, option):
+    def _export_file(self, title: str, name: str, ext: str, text: str, fn, *options):
         path = self._ask_target(title, name, ext)
         if not path:
             return None, None
-        refs, marks = self._content()
-        return path, self._try(title, text, fn, refs, self.session.sources, path, marks, option,
+        return path, self._try(title, text, fn, self._content(), path, *options,
                                folder=os.path.dirname(os.path.realpath(path)))
 
     def export_docx(self) -> None:
@@ -573,6 +663,15 @@ class MainWindow(QMainWindow):
                 ", ".join(map(str, result["incompletas"]))))
         QMessageBox.information(self, title, "\n\n".join(notes))
 
+    def export_flat(self) -> None:
+        """Campos y anotaciones pasan a formar parte de la página."""
+        title = self.tr("Exportar PDF aplanado")
+        if self._confirm_losses(self.document.pages):
+            path, done = self._export_file(title, self.tr("{} (aplanado).pdf").format(self.stem), ".pdf",
+                                           self.tr("Aplanando…"), convert.flatten)
+            if done:
+                self.statusBar().showMessage(self.tr("Guardado en {}").format(path), 6000)
+
     def export_compressed(self) -> None:
         title = self.tr("Exportar PDF comprimido")
         dialog = ChoiceDialog(title, [
@@ -593,6 +692,7 @@ class MainWindow(QMainWindow):
 
     # --- cierre y arrastre sobre la ventana -------------------------------------------
     def _confirm_discard(self) -> bool:
+        self.viewer.editor.finish()
         if not self.document.dirty:
             return True
         B = QMessageBox.StandardButton

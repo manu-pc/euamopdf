@@ -37,9 +37,12 @@ class Session:
     def folder(self) -> str:
         return self._dir.name
 
-    def copy(self, path: str) -> str:
+    def new_path(self, ext: str) -> str:
         self._next += 1
-        dest = os.path.join(self._dir.name, f"{self._next}{Path(path).suffix.lower()}")
+        return os.path.join(self._dir.name, f"{self._next}{ext}")
+
+    def copy(self, path: str) -> str:
+        dest = self.new_path(Path(path).suffix.lower())
         shutil.copyfile(path, dest)
         return dest
 

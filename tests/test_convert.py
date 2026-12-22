@@ -7,11 +7,12 @@ import pytest
 from PIL import Image
 
 from euamopdf.core import convert, engine
-from euamopdf.core.document import Source, PageRef
+from euamopdf.core.document import Content, PageRef, Source
 
 
 def load(path):
-    return [PageRef(1, i, s) for i, s in enumerate(engine.inspect(path).sizes)], {1: Source(1, path, "x.pdf")}
+    pages = tuple(PageRef(1, i, s) for i, s in enumerate(engine.inspect(path).sizes))
+    return Content(pages, {1: Source(1, path, "x.pdf")})
 
 
 @pytest.mark.parametrize("orientation,size,corner", [
@@ -59,9 +60,9 @@ def test_multipage_tiff_and_bad_image(tmp_path):
 
 
 def test_to_images(make_pdf, tmp_path):
-    refs, srcs = load(make_pdf("a", 2))
+    content = load(make_pdf("a", 2))
     for fmt, magic in (("png", b"\x89PNG"), ("jpg", b"\xff\xd8")):
-        files = convert.to_images(refs, srcs, str(tmp_path), [(), ()], ["a 1", "a 2"], fmt, 100)
+        files = convert.to_images(content, str(tmp_path), ["a 1", "a 2"], fmt, 100)
         assert [os.path.basename(f) for f in files] == [f"a 1.{fmt}", f"a 2.{fmt}"]
         assert open(files[0], "rb").read(4).startswith(magic)
         assert Image.open(files[0]).size == (827, 1170)
@@ -73,11 +74,11 @@ def test_compress(tmp_path, make_pdf):
     Image.effect_noise((2500, 3500), 40).convert("RGB").save(src, quality=95)
     pdf, out = str(tmp_path / "a.pdf"), str(tmp_path / "out.pdf")
     convert.image_to_pdf(src, pdf)
-    refs, srcs = load(pdf)
-    before, after = convert.compress(refs, srcs, out, [()], "media")
+    content = load(pdf)
+    before, after = convert.compress(content, out, "media")
     assert after < before / 3 and os.path.getsize(out) == after
-    refs, srcs = load(out)
-    before, after = convert.compress(refs, srcs, str(tmp_path / "otra.pdf"), [()], "alta")
+    content = load(out)
+    before, after = convert.compress(content, str(tmp_path / "otra.pdf"), "alta")
     assert after <= before
 
 
@@ -103,9 +104,9 @@ def report_pdf(tmp_path_factory):
 
 
 def test_docx_keeps_structure(report_pdf, tmp_path):
-    refs, srcs = load(report_pdf)
+    content = load(report_pdf)
     out = str(tmp_path / "o.docx")
-    assert convert.to_docx(refs, srcs, out, [()] * len(refs), True) == {"imagen": [], "sin_texto": [], "incompletas": []}
+    assert convert.to_docx(content, out, True) == {"imagen": [], "sin_texto": [], "incompletas": []}
     d = docx.Document(out)
     style = {p.text.strip(): p.style.name for p in d.paragraphs if p.text.strip()}
     assert style["Informe anual"] == "Heading 1" and style["Introducción"].startswith("Heading")
@@ -118,18 +119,18 @@ def test_docx_failed_page_becomes_picture(make_pdf, tmp_path, monkeypatch):
     from pdf2docx.page.Page import Page
     original = Page.parse
     monkeypatch.setattr(Page, "parse", lambda self, **k: 1 / 0 if self.id == 1 else original(self, **k))
-    refs, srcs = load(make_pdf("a", 3))
+    content = load(make_pdf("a", 3))
     out = str(tmp_path / "o.docx")
-    assert convert.to_docx(refs, srcs, out, [()] * 3, True)["imagen"] == [2]
+    assert convert.to_docx(content, out, True)["imagen"] == [2]
     assert len(docx.Document(out).inline_shapes) == 1
 
 
 def test_docx_identical_keeps_page_count(make_pdf, tmp_path):
     if not shutil.which("soffice"):
         pytest.skip("sin LibreOffice")
-    refs, srcs = load(make_pdf("a", 3))
+    content = load(make_pdf("a", 3))
     out, back = str(tmp_path / "o.docx"), str(tmp_path / "o.pdf")
-    convert.to_docx(refs, srcs, out, [()] * 3, False)
+    convert.to_docx(content, out, False)
     convert.office_to_pdf(out, back)
     assert len(engine.inspect(back).sizes) == 3
 
@@ -148,9 +149,9 @@ def test_docx_includes_annotations_and_fields(make_pdf, tmp_path):
         w.field_name, w.field_type, w.rect, w.field_value = "n", pymupdf.PDF_WIDGET_TYPE_TEXT, pymupdf.Rect(72, 300, 300, 320), "Rellenado"
         d[0].add_widget(w)
         d.save(path + "x")
-    refs, srcs = load(path + "x")
+    content = load(path + "x")
     out = str(tmp_path / "o.docx")
-    assert convert.to_docx(refs, srcs, out, [()], True)["incompletas"] == []
+    assert convert.to_docx(content, out, True)["incompletas"] == []
     text = "\n".join("".join(e.itertext()) for e in [docx.Document(out).element.body])
     assert "Anotado aparte" in text and "Rellenado" in text
 
@@ -166,9 +167,9 @@ def test_compress_keeps_transparency_and_small_jpegs(tmp_path):
     p.insert_image((50, 50, 250, 250), filename=str(tmp_path / "a.png"))
     p.insert_image((300, 50, 550, 300), filename=str(tmp_path / "b.jpg"))
     d.save(tmp_path / "a.pdf")
-    refs, srcs = load(str(tmp_path / "a.pdf"))
+    content = load(str(tmp_path / "a.pdf"))
     out = str(tmp_path / "o.pdf")
-    before, after = convert.compress(refs, srcs, out, [()], "baja")
+    before, after = convert.compress(content, out, "baja")
     assert after < before / 2
     with pymupdf.open(out) as o:
         a, b = d[0].get_pixmap(dpi=36), o[0].get_pixmap(dpi=36)

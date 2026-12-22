@@ -1,33 +1,37 @@
 """Diálogos de encabezado y pie, marca de agua y exportación."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFormLayout, QGridLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QSlider,
                                QSpinBox, QVBoxLayout)
 
 from ..core.document import parse_ranges
+from ..core.edits import Protection
 from ..core.marks import HeaderFooter, Watermark
 
 B = QDialogButtonBox.StandardButton
 
 
 class ColorButton(QPushButton):
+    picked = Signal(str)
+
     def __init__(self, color: str):
         super().__init__()
         self.setFixedWidth(60)
-        self._show(color)
+        self.show_color(color)
         self.clicked.connect(self._pick)
 
-    def _show(self, color: str) -> None:
+    def show_color(self, color: str) -> None:
         self.color = color
         self.setStyleSheet(f"background-color: {color}")
 
     def _pick(self) -> None:
         c = QColorDialog.getColor(QColor(self.color), self)
         if c.isValid():
-            self._show(c.name())
+            self.show_color(c.name())
+            self.picked.emit(self.color)
 
 
 class _Dialog(QDialog):
@@ -156,3 +160,54 @@ class ChoiceDialog(_Dialog):
 
     def value(self):
         return next(v for b, v in self._buttons if b.isChecked())
+
+
+class ProtectDialog(_Dialog):
+    def __init__(self, current: Protection | None, parent=None):
+        super().__init__(self.tr("Proteger con contraseña"), parent, remove=current is not None)
+        p = current or Protection()
+        self.edits = [QLineEdit(t, echoMode=QLineEdit.EchoMode.Password) for t in (p.user, p.user, p.owner, p.owner)]
+        self.user, self.user2, self.owner, self.owner2 = self.edits
+        self.allow = [QCheckBox(self.tr(t), checked=v) for t, v in (
+            ("Imprimir", p.can_print), ("Copiar texto e imágenes", p.can_copy), ("Modificar, anotar y rellenar", p.can_modify))]
+        self.error = QLabel()
+        self.error.setStyleSheet("color: #b00020")
+        self.form.addRow(self.tr("Contraseña para abrirlo:"), self.user)
+        self.form.addRow(self.tr("Repetir:"), self.user2)
+        self.form.addRow(self.tr("Contraseña de permisos (opcional):"), self.owner)
+        self.form.addRow(self.tr("Repetir:"), self.owner2)
+        for i, box in enumerate(self.allow):
+            self.form.addRow(self.tr("Sin ella se puede:") if i == 0 else "", box)
+        note = QLabel(self.tr("Se aplica al guardar. Sin la contraseña no se podrá recuperar el documento.\n"
+                              "Los permisos son orientativos: algunos programas no los respetan."))
+        note.setEnabled(False)
+        self.form.addRow(note)
+        self.form.addRow(self.error)
+        self.owner.textChanged.connect(self._sync)
+        self._sync()
+
+    def _sync(self) -> None:
+        for box in self.allow:
+            box.setEnabled(bool(self.owner.text()))
+
+    def accept(self) -> None:
+        user, user2, owner, owner2 = (e.text() for e in self.edits)
+        error = ""
+        if user != user2 or owner != owner2:
+            error = self.tr("Las contraseñas no coinciden.")
+        elif not user and not owner:
+            error = self.tr("Escribe una contraseña.")
+        elif user == owner:
+            error = self.tr("La contraseña de permisos debe ser distinta de la de abrir.")
+        elif any(len(x.encode()) > 127 for x in (user, owner)):
+            error = self.tr("La contraseña es demasiado larga.")
+        self.error.setText(error)
+        if not error:
+            super().accept()
+
+    def value(self) -> Protection | None:
+        if self.removed:
+            return None
+        if not self.owner.text():
+            return Protection(self.user.text())
+        return Protection(self.user.text(), self.owner.text(), *(b.isChecked() for b in self.allow))

@@ -12,14 +12,13 @@ import tempfile
 import unicodedata
 import warnings
 from collections import Counter
-from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pymupdf
 
-from .document import PageRef, Source
-from .engine import OutputFolder, PdfError, atomic_output, compose
-from .marks import PageMarks
+from .document import Content
+from .engine import OutputFolder, PdfError, atomic_output, check_output, compose, encryption
 from .progress import report
 
 IMAGES = (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif")
@@ -105,11 +104,10 @@ def office_to_pdf(path: str, out: str) -> bool:
 # --- salida -----------------------------------------------------------------------
 
 
-def to_images(refs: Sequence[PageRef], sources: dict[int, Source], folder: str, marks: Sequence[PageMarks],
-              names: list[str], fmt: str, dpi: int) -> list[str]:
+def to_images(content: Content, folder: str, names: list[str], fmt: str, dpi: int) -> list[str]:
     with OutputFolder(folder) as out, tempfile.TemporaryDirectory() as work:
         pdf = os.path.join(work, "doc.pdf")
-        compose(refs, sources, pdf, marks)
+        compose(replace(content, protection=None), pdf)
         with pymupdf.open(pdf) as doc:
             for i, page in enumerate(doc):
                 report(i, len(doc))
@@ -125,30 +123,38 @@ def to_images(refs: Sequence[PageRef], sources: dict[int, Source], folder: str, 
 LEVELS = {"alta": (200, 85), "media": (150, 70), "baja": (100, 50)}
 
 
-def compress(refs: Sequence[PageRef], sources: dict[int, Source], target: str, marks: Sequence[PageMarks],
-             level: str) -> tuple[int, int]:
+def compress(content: Content, target: str, level: str) -> tuple[int, int]:
     """Devuelve (tamaño sin comprimir, tamaño final). Nunca deja un fichero mayor."""
     dpi, quality = LEVELS[level]
-    with atomic_output(target) as tmp:
-        compose(refs, sources, tmp, marks)
-        before = os.path.getsize(tmp)
-        small = tmp + ".min"
-        try:
-            with pymupdf.open(tmp) as doc:
-                _shrink_images(doc, dpi, quality)
-                doc.subset_fonts()
-                doc.save(small, garbage=4, deflate=True, deflate_images=True, deflate_fonts=True, use_objstms=1)
-            with pymupdf.open(small) as check:
-                ok = len(check) == len(refs)
-            after = os.path.getsize(small)
-            if ok and after < before:
-                os.replace(small, tmp)
-            else:
-                after = before
-        finally:
-            if os.path.exists(small):
-                os.unlink(small)
+    with atomic_output(target) as tmp, tempfile.TemporaryDirectory() as work:
+        plain, small = os.path.join(work, "a.pdf"), os.path.join(work, "b.pdf")
+        compose(replace(content, protection=None), plain)
+        before = os.path.getsize(plain)
+        lock = encryption(content.protection)
+        with pymupdf.open(plain) as doc:
+            _shrink_images(doc, dpi, quality)
+            doc.subset_fonts()
+            doc.save(small, garbage=4, deflate=True, deflate_images=True, deflate_fonts=True, use_objstms=1, **lock)
+        after = os.path.getsize(small)
+        if after < before:
+            shutil.copyfile(small, tmp)
+        else:
+            compose(content, tmp)
+            after = before
+        check_output(tmp, len(content.pages), content.protection)
     return before, after
+
+
+def flatten(content: Content, target: str) -> bool:
+    """Campos y anotaciones pasan a ser contenido fijo de la página."""
+    with atomic_output(target) as tmp, tempfile.TemporaryDirectory() as work:
+        plain = os.path.join(work, "a.pdf")
+        compose(replace(content, protection=None), plain)
+        with pymupdf.open(plain) as doc:
+            doc.bake()
+            doc.save(tmp, garbage=3, deflate=True, **encryption(content.protection))
+        check_output(tmp, len(content.pages), content.protection)
+    return True
 
 
 def _shrink_images(doc: pymupdf.Document, dpi: int, quality: int) -> None:
@@ -201,13 +207,12 @@ def _shrink_images(doc: pymupdf.Document, dpi: int, quality: int) -> None:
             doc.xref_set_key(xref, name, value)
 
 
-def to_docx(refs: Sequence[PageRef], sources: dict[int, Source], target: str, marks: Sequence[PageMarks],
-            editable: bool) -> dict[str, list[int]]:
+def to_docx(content: Content, target: str, editable: bool) -> dict[str, list[int]]:
     """Devuelve las páginas (desde 1) que van como imagen, que no tienen texto o a las que
     les falta parte de él en el resultado."""
     with atomic_output(target) as tmp, tempfile.TemporaryDirectory() as work:
         pdf = os.path.join(work, "doc.pdf")
-        compose(refs, sources, pdf, marks)
+        compose(replace(content, protection=None), pdf)
         if editable:
             return _editable_docx(pdf, tmp)
         _picture_docx(pdf, tmp)

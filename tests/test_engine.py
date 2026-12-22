@@ -7,8 +7,12 @@ import pymupdf
 import pytest
 
 from euamopdf.core import engine
-from euamopdf.core.document import PageRef, Source
+from euamopdf.core.document import Content, PageRef, Source
 from euamopdf.core.marks import HeaderFooter, Marks, Watermark, resolve
+
+
+def build(refs, sources, out, marks=(), **more):
+    engine.build(Content(tuple(refs), sources, tuple(marks), **more), out)
 
 
 class Srcs:
@@ -41,7 +45,7 @@ def test_combine_reorder_duplicate_blank(make_pdf, srcs, tmp_path):
     turned = PageRef(a[0].source, 0, a[0].size, 90)
     refs = [b[2], a[0], c[1], turned, a[2], PageRef(None, 0, (300, 400)), a[0]]
     out = str(tmp_path / "out.pdf")
-    engine.build(refs, srcs.map, out)
+    build(refs, srcs.map, out)
     assert texts(out) == ["b-pag3", "a-pag1", "c-pag2", "a-pag1", "a-pag3", "", "a-pag1"]
     with pymupdf.open(out) as d:
         assert [p.rotation for p in d] == [0, 0, 0, 90, 0, 0, 0]
@@ -52,7 +56,7 @@ def test_combine_reorder_duplicate_blank(make_pdf, srcs, tmp_path):
 def test_deleted_page_content_is_gone(make_pdf, srcs, tmp_path):
     refs = srcs.add(make_pdf("a", 3))
     out = str(tmp_path / "out.pdf")
-    engine.build([refs[0], refs[2]], srcs.map, out)
+    build([refs[0], refs[2]], srcs.map, out)
     with pymupdf.open(out) as d:
         streams = b"".join(d.xref_stream(x) or b"" for x in range(1, d.xref_length()) if d.xref_is_stream(x))
     hexed = b"".join(re.findall(rb"<([0-9a-f]+)>", streams))
@@ -62,11 +66,11 @@ def test_deleted_page_content_is_gone(make_pdf, srcs, tmp_path):
 def test_toc_follows_pages(make_pdf, srcs, tmp_path):
     a = srcs.add(make_pdf("a", 4, toc=[[1, "Uno", 1], [2, "Uno.1", 2], [1, "Dos", 3], [2, "Dos.1", 4]]))
     out = str(tmp_path / "out.pdf")
-    engine.build([a[3], a[2], a[1]], srcs.map, out)  # sin "Uno": su hijo sube de nivel
+    build([a[3], a[2], a[1]], srcs.map, out)  # sin "Uno": su hijo sube de nivel
     with pymupdf.open(out) as d:
         assert d.get_toc() == [[1, "Uno.1", 3], [1, "Dos", 2], [2, "Dos.1", 1]]
     b = srcs.add(make_pdf("b", 1))
-    engine.build(a + b, srcs.map, out)
+    build(a + b, srcs.map, out)
     with pymupdf.open(out) as d:
         assert d.get_toc()[0] == [1, "a", 1] and d.get_toc()[1] == [2, "Uno", 1] and d.get_toc()[-1] == [1, "b", 5]
     assert engine.chapters(a, srcs.map) == [("Uno", [0, 1]), ("Dos", [2, 3])]
@@ -80,10 +84,10 @@ def test_internal_links_survive(make_pdf, srcs, tmp_path):
     os.replace(path + "x", path)
     b, a = srcs.add(make_pdf("b", 1)), srcs.add(path)
     out = str(tmp_path / "out.pdf")
-    engine.build([a[2], a[0]], srcs.map, out)
+    build([a[2], a[0]], srcs.map, out)
     with pymupdf.open(out) as d:
         assert d[1].get_links()[0]["page"] == 0
-    engine.build([b[0], a[2], a[0]], srcs.map, out)
+    build([b[0], a[2], a[0]], srcs.map, out)
     with pymupdf.open(out) as d:
         assert d[2].get_links()[0]["page"] == 1
 
@@ -99,7 +103,7 @@ def test_form_fields_survive_merge(make_pdf, srcs, tmp_path):
     b, f = srcs.add(make_pdf("b", 1)), srcs.add(path)
     out = str(tmp_path / "out.pdf")
     for refs, page in (([f[1], b[0]], 0), ([b[0], f[1]], 1)):
-        engine.build(refs, srcs.map, out)
+        build(refs, srcs.map, out)
         with pymupdf.open(out) as d:
             assert d.is_form_pdf == 1
             assert [w.field_value for w in d[page].widgets()] == ["Ana"]
@@ -108,7 +112,7 @@ def test_form_fields_survive_merge(make_pdf, srcs, tmp_path):
 def test_untouched_is_byte_identical(make_pdf, srcs, tmp_path):
     path = make_pdf("a", 3)
     out = tmp_path / "out.pdf"
-    engine.build(srcs.add(path), srcs.map, str(out))
+    build(srcs.add(path), srcs.map, str(out))
     assert out.read_bytes() == open(path, "rb").read()
 
 
@@ -120,7 +124,7 @@ def test_password(make_pdf, srcs, tmp_path):
     out = str(tmp_path / "out.pdf")
     refs = srcs.add(path, "clave")
     assert engine.inspect(path, "clave").encrypted
-    engine.build(refs, srcs.map, out)
+    build(refs, srcs.map, out)
     assert texts(out) == ["a-pag1", "a-pag2"]
 
 
@@ -135,7 +139,7 @@ def test_failed_save_keeps_original(make_pdf, srcs, tmp_path, monkeypatch):
         raise OSError(28, "No queda espacio")
     monkeypatch.setattr(engine, "_compose", boom)
     with pytest.raises(engine.PdfError):
-        engine.build(refs[::-1], srcs.map, str(target))
+        build(refs[::-1], srcs.map, str(target))
     assert target.read_bytes() == b"original" and os.listdir(folder) == ["x.pdf"]
 
 
@@ -145,7 +149,7 @@ def test_save_keeps_mode_and_symlink(make_pdf, srcs, tmp_path):
     real.write_bytes(b"x")
     real.chmod(0o600)
     link.symlink_to(real)
-    engine.build(refs[::-1], srcs.map, str(link))
+    build(refs[::-1], srcs.map, str(link))
     assert link.is_symlink() and stat.S_IMODE(real.stat().st_mode) == 0o600
     assert texts(real) == ["a-pag2", "a-pag1"]
 
@@ -155,7 +159,7 @@ def test_split_never_overwrites(make_pdf, srcs, tmp_path):
     folder = tmp_path / "partes"
     folder.mkdir()
     (folder / "x_y.pdf").write_bytes(b"mio")
-    files = engine.split(refs, srcs.map, str(folder), [("x/y", [0]), ("x/y", [1, 2])])
+    files = engine.split(Content(tuple(refs), srcs.map), str(folder), [("x/y", [0]), ("x/y", [1, 2])])
     assert [os.path.basename(f) for f in files] == ["x_y (2).pdf", "x_y (3).pdf"]
     assert (folder / "x_y.pdf").read_bytes() == b"mio" and texts(files[1]) == ["a-pag2", "a-pag3"]
 
@@ -183,7 +187,7 @@ def test_layers_attachments_and_lang_survive(make_pdf, srcs, tmp_path):
         d.save(path + "x")
     os.replace(path + "x", path)
     out = str(tmp_path / "out.pdf")
-    engine.build(srcs.add(path)[::-1], srcs.map, out)
+    build(srcs.add(path)[::-1], srcs.map, out)
     with pymupdf.open(out) as d:
         assert [g["name"] for g in d.get_ocgs().values()] == ["capa"]
         assert d.embfile_get("datos.txt") == b"hola" and d.language == "es"
@@ -205,7 +209,7 @@ def test_marks_match_preview(make_pdf, srcs, tmp_path, own, extra):
     ref = PageRef(ref.source, 0, ref.size, extra)
     marks = resolve(Marks(HeaderFooter(("Título ñ", "", "€", "", "Página {n} de {total}", "")), Watermark("BORRADOR")), 0, 7)
     out = str(tmp_path / "out.pdf")
-    engine.build([ref], srcs.map, out, [marks])
+    build([ref], srcs.map, out, [marks])
     valid(out)
     plain = engine.render(srcs.map[1], 0, extra, 2)
     layer = engine.render_marks(ref.view_size, marks, 2)
@@ -226,7 +230,7 @@ def test_marks_after_unbalanced_content(make_pdf, srcs, tmp_path):
         d.update_stream(x, b"0.1 0 0 0.1 0 0 cm " + d.xref_stream(x))
         d.save(path + "x")
     out = str(tmp_path / "out.pdf")
-    engine.build(srcs.add(path + "x"), srcs.map, out, [resolve(Marks(HeaderFooter()), 0, 1)])
+    build(srcs.add(path + "x"), srcs.map, out, [resolve(Marks(HeaderFooter()), 0, 1)])
     with pymupdf.open(out) as d:
         word = d[0].get_text("words")[-1]
     assert word[4] == "1" and 290 < word[0] < 300 and 800 < word[1] < 815

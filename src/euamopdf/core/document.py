@@ -6,9 +6,11 @@ construye al guardar (ver engine.build).
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
-from .marks import HeaderFooter, Marks, PageMarks, Watermark, resolve
+from .edits import Edit, Protection
+from .marks import HeaderFooter, Marks, PageMarks, Watermark, resolve, resolve_all
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ class PageRef:
     index: int
     size: tuple[float, float]  # tal como se ve en el origen, en puntos
     rotation: int = 0  # giro añadido, sentido horario
+    edits: tuple[Edit, ...] = ()
 
     @property
     def view_size(self) -> tuple[float, float]:
@@ -37,25 +40,59 @@ class PageRef:
 
 
 Pages = tuple[PageRef, ...]
-State = tuple[Pages, Marks]
+Values = tuple[tuple[tuple[int, str], str], ...]  # ((origen, campo), valor), ordenado
+
+
+class State(NamedTuple):
+    pages: Pages
+    marks: Marks = Marks()
+    values: Values = ()  # lo rellenado en formularios
+    protection: Protection | None = None
+
+
+@dataclass(frozen=True)
+class Content:
+    """Todo lo que hace falta para generar un PDF con (parte de) el documento."""
+
+    pages: Pages
+    sources: dict[int, Source]
+    marks: tuple[PageMarks, ...] = ()  # una entrada por página, o vacío
+    values: Values = ()
+    protection: Protection | None = field(default=None, repr=False)
+
+    def subset(self, rows: Iterable[int]) -> Content:
+        rows = list(rows)
+        return replace(self, pages=tuple(self.pages[r] for r in rows),
+                       marks=tuple(self.marks[r] for r in rows) if self.marks else ())
 
 
 class Document:
     """Las operaciones devuelven las posiciones que deberían quedar seleccionadas."""
 
-    def __init__(self, pages: Iterable[PageRef] = ()):
-        self._state: State = (tuple(pages), Marks())
+    def __init__(self, pages: Iterable[PageRef] = (), protection: Protection | None = None):
+        self._state = State(tuple(pages), protection=protection)
         self._saved: State | None = self._state
         self._undo: list[tuple[str, State]] = []
         self._redo: list[tuple[str, State]] = []
 
     @property
     def pages(self) -> Pages:
-        return self._state[0]
+        return self._state.pages
 
     @property
     def marks(self) -> Marks:
-        return self._state[1]
+        return self._state.marks
+
+    @property
+    def protection(self) -> Protection | None:
+        return self._state.protection
+
+    def source_values(self, source: int | None) -> tuple[tuple[str, str], ...]:
+        return tuple((name, v) for (sid, name), v in self._state.values if sid == source)
+
+    def content(self, sources: dict[int, Source]) -> Content:
+        return Content(self.pages, sources, tuple(resolve_all(self.marks, len(self.pages))),
+                       self._state.values, self.protection)
 
     def page_marks(self, row: int) -> PageMarks:
         return resolve(self.marks, row, len(self.pages))
@@ -79,8 +116,10 @@ class Document:
         """Para documentos combinados o convertidos, que no existen en disco."""
         self._saved = None
 
-    def _set(self, label: str, pages: Iterable[PageRef] | None = None, marks: Marks | None = None) -> None:
-        new = (self.pages if pages is None else tuple(pages), marks or self.marks)
+    def _set(self, label: str, pages: Iterable[PageRef] | None = None, **changes) -> None:
+        if pages is not None:
+            changes["pages"] = tuple(pages)
+        new = self._state._replace(**changes)
         if new == self._state:
             return
         self._undo.append((label, self._state))
@@ -104,6 +143,28 @@ class Document:
 
     def set_watermark(self, watermark: Watermark | None) -> None:
         self._set("marca de agua", marks=replace(self.marks, watermark=watermark))
+
+    def set_value(self, source: int, name: str, value: str) -> None:
+        values = dict(self._state.values)
+        values[source, name] = value
+        self._set("rellenar campo", values=tuple(sorted(values.items())))
+
+    def set_protection(self, protection: Protection | None) -> None:
+        self._set("contraseña", protection=protection)
+
+    def _set_edits(self, row: int, edits: Iterable[Edit], label: str) -> None:
+        page = replace(self.pages[row], edits=tuple(edits))
+        self._set(label, self.pages[:row] + (page,) + self.pages[row + 1:])
+
+    def add_edit(self, row: int, edit: Edit, label: str = "anotación") -> int:
+        self._set_edits(row, (*self.pages[row].edits, edit), label)
+        return len(self.pages[row].edits) - 1
+
+    def change_edit(self, row: int, i: int, edit: Edit | None) -> None:
+        """Sustituye la anotación `i`, o la borra si `edit` es None."""
+        old = self.pages[row].edits
+        self._set_edits(row, old[:i] + ((edit,) if edit else ()) + old[i + 1:],
+                        "cambiar anotación" if edit else "borrar anotación")
 
     def insert(self, at: int, refs: Iterable[PageRef], label: str = "insertar páginas") -> list[int]:
         refs = tuple(refs)
