@@ -18,7 +18,7 @@ from pathlib import Path
 import pymupdf
 
 from .document import Content
-from .engine import OutputFolder, PdfError, atomic_output, check_output, compose, encryption
+from .engine import OutputFolder, PdfError, _font, atomic_output, check_output, compose, encryption
 from .progress import report
 
 IMAGES = (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif")
@@ -157,6 +157,51 @@ def flatten(content: Content, target: str) -> bool:
     return True
 
 
+_PDFA = """%!
+/ICCProfile ({icc}) def
+[/_objdef {{icc_PDFA}} /type /stream /OBJ pdfmark
+[{{icc_PDFA}} <</N 3>> /PUT pdfmark
+[{{icc_PDFA}} ICCProfile (r) file /PUT pdfmark
+[/_objdef {{OutputIntent_PDFA}} /type /dict /OBJ pdfmark
+[{{OutputIntent_PDFA}} <</Type /OutputIntent /S /GTS_PDFA1 /DestOutputProfile {{icc_PDFA}}
+  /OutputConditionIdentifier (sRGB)>> /PUT pdfmark
+[{{Catalog}} <</OutputIntents [{{OutputIntent_PDFA}}]>> /PUT pdfmark
+"""
+
+
+def to_pdfa(content: Content, target: str) -> bool:
+    """PDF/A-2b con Ghostscript. Campos y anotaciones pasan a ser contenido fijo y no puede llevar contraseña."""
+    from PIL import ImageCms
+
+    gs = shutil.which("gs")
+    if not gs:
+        raise PdfError("Para crear PDF/A hace falta tener instalado Ghostscript, por ejemplo con:\n\n"
+                       "sudo apt install ghostscript")
+    with atomic_output(target) as tmp, tempfile.TemporaryDirectory() as work:
+        plain, icc, prolog, out = (os.path.join(work, n) for n in ("a.pdf", "srgb.icc", "def.ps", "b.pdf"))
+        flatten(replace(content, protection=None), plain)
+        Path(icc).write_bytes(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        Path(prolog).write_text(_PDFA.format(icc=icc))
+        lossless = [f"-d{a}{k}Images{b}" for k in ("Color", "Gray") for a, b in (("Downsample", "=false"), ("AutoFilter", "=false"))]
+        try:
+            done = subprocess.run(
+                [*_isolated(), gs, "-dSAFER", f"--permit-file-read={icc}", "-dBATCH", "-dNOPAUSE", "-dNOOUTERSAVE", "-q",
+                 "-sDEVICE=pdfwrite", "-dPDFA=2", "-dPDFACompatibilityPolicy=1", "-sColorConversionStrategy=RGB",
+                 *lossless, "-dDownsampleMonoImages=false", "-dColorImageFilter=/FlateEncode", "-dGrayImageFilter=/FlateEncode",
+                 "-dAutoRotatePages=/None", f"-sOutputFile={out}", prolog, plain],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=1800, cwd=work)
+        except subprocess.TimeoutExpired as e:
+            raise PdfError("Ghostscript ha tardado demasiado.") from e
+        if done.returncode or not os.path.exists(out):
+            raise PdfError("Ghostscript no ha podido convertir el documento.")
+        with pymupdf.open(out) as doc:  # si algo no cabe en la norma, Ghostscript escribe un PDF normal
+            if "pdfaid" not in doc.get_xml_metadata() or "reverting to normal" in (done.stdout + done.stderr).lower():
+                raise PdfError("El documento tiene elementos que no admite PDF/A. No se ha guardado nada.")
+        shutil.copyfile(out, tmp)
+        check_output(tmp, len(content.pages))
+    return True
+
+
 def _shrink_images(doc: pymupdf.Document, dpi: int, quality: int) -> None:
     """Reduce cada imagen solo si sale ganando. (Document.rewrite_images de PyMuPDF
     llega a aumentar el tamaño cuando los JPEG ya venían comprimidos.)"""
@@ -216,7 +261,7 @@ def to_docx(content: Content, target: str, editable: bool) -> dict[str, list[int
         if editable:
             return _editable_docx(pdf, tmp)
         _picture_docx(pdf, tmp)
-        return {"imagen": [], "sin_texto": [], "incompletas": []}
+        return {"imagen": [], "sin_texto": [], "incompletas": [], "reconocidas": []}
 
 
 def _page_picture(page: pymupdf.Page) -> io.BytesIO:
@@ -265,6 +310,7 @@ def _editable_docx(pdf: str, out: str) -> dict[str, list[int]]:
     flat = pdf + ".plano"
     with pymupdf.open(pdf) as src:
         src.bake()
+        recognised = _show_recognised(src)
         src.save(flat)
     pdf = flat
 
@@ -305,7 +351,41 @@ def _editable_docx(pdf: str, out: str) -> dict[str, list[int]]:
         if i not in as_picture and missing.total() > 0.02 * page_words.total():
             incomplete.append(i)
     return {"imagen": as_picture, "sin_texto": [n for n in no_text if n not in as_picture],
-            "incompletas": incomplete}
+            "incompletas": incomplete, "reconocidas": recognised}
+
+
+def _show_recognised(doc: pymupdf.Document) -> list[int]:
+    """Páginas escaneadas con texto reconocido: se cambian por ese texto a la vista, que es
+    lo que se quiere editar. La imagen del escaneado se pierde. Devuelve cuáles (desde 1)."""
+    changed = []
+    for i in range(len(doc)):
+        page = doc[i]
+        lines = [x for b in page.get_text("dict")["blocks"] for x in b.get("lines", ())]
+        hidden = [x for x in lines if all(not s.get("alpha", 255) for s in x["spans"])]
+        count = [sum(len(s["text"]) for x in group for s in x["spans"]) for group in (lines, hidden)]
+        if not count[1] or count[1] < 0.6 * count[0]:
+            continue
+        page.remove_rotation()
+        lines = [x for b in page.get_text("dict")["blocks"] for x in b.get("lines", ()) if x["dir"][0] > 0.99]
+        if not lines:
+            continue
+        sizes = sorted((x["bbox"][3] - x["bbox"][1]) * 0.8 for x in lines)
+        usual = sizes[len(sizes) // 2]
+        new = doc.new_page(i, width=page.rect.width, height=page.rect.height)
+        writer = pymupdf.TextWriter(new.rect)
+        for x in lines:
+            text = "".join(s["text"] for s in x["spans"]).strip()
+            x0, y0, x1, y1 = x["bbox"]
+            size = (y1 - y0) * 0.8
+            size = round(usual if abs(size - usual) < 0.3 * usual else size)
+            if text and size:
+                font = _font(text)
+                size = min(size, (x1 - x0) * 1.05 / max(font.text_length(text, 1), 0.01))
+                writer.append((x0, y1 - (y1 - y0) * 0.22), text, font=font, fontsize=size)
+        writer.write_text(new)
+        doc.delete_page(i + 1)
+        changed.append(i + 1)
+    return changed
 
 
 def _words(text: str) -> list[str]:

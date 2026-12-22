@@ -32,7 +32,7 @@ class Renderer(QObject):
         self._failed: set[Key] = set()
         self._closed = False
         self._latest: dict[tuple, Key] = {}  # último dibujo de cada página
-        self._infos: dict[tuple[int, int], PageInfo] = {}
+        self._infos: dict[tuple, PageInfo] = {}
         self._done.connect(self._finish)
 
     def get(self, ref: PageRef, scale: float, values: tuple = ()) -> QPixmap | None:
@@ -47,10 +47,14 @@ class Renderer(QObject):
         """Texto, campos y notas de la página en su PDF de origen."""
         if ref.source is None:
             return PageInfo((), (), ())
-        where = ref.source, ref.index
+        layer = next((e for e in ref.edits if e.kind == "ocr"), None)
+        where = ref.source, ref.index, layer
         if where not in self._infos:
             self._ask(("info", *where))
         return self._infos.get(where)
+
+    def field_names(self) -> set[str]:
+        return {f.name for info in self._infos.values() for f in info.fields}
 
     def get_marks(self, ref: PageRef, marks: PageMarks, scale: float) -> QPixmap | None:
         """Capa transparente con numeración, encabezados y marca de agua."""
@@ -85,7 +89,7 @@ class Renderer(QObject):
         key, _ = self._wanted.popitem()
         self._busy = key
         if key[0] == "info":
-            future = self._worker.submit(engine.page_info, self._session.sources[key[1]], key[2])
+            future = self._worker.submit(engine.page_info, self._session.sources[key[1]], *key[2:])
         elif key[0] == "page" and key[1] is None:
             future = self._worker.submit(engine.render_blank, *key[2:6])
         elif key[0] == "page":

@@ -13,6 +13,7 @@ dependencies = [
     "pikepdf>=10.18.5",
     "pymupdf>=1.28,<2",  # la 2.x descoloca el texto que sigue a lo censurado
     "pyside6-essentials>=6.12.1",
+    "pyhanko>=0.38",
 ]
 
 [build-system]

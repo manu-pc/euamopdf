@@ -11,7 +11,7 @@ from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage
 from PySide6.QtWidgets import (QDockWidget, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QProgressDialog, QSplitter, QStackedWidget, QStyle, QToolButton)
 
-from ..core import convert, engine
+from ..core import batch, compare, convert, engine, ocr, sign
 from ..core.document import Content, Document, PageRef
 from ..core.edits import Bookmark, Protection
 from ..session import Session
@@ -22,6 +22,7 @@ from .editing import SELECT
 from .render import Renderer
 from .signature import SignatureDialog
 from .split_dialog import SplitDialog
+from .tools import BatchDialog, CompareWindow, OcrDialog, SignDialog
 from .thumbs import OPENABLE, PageModel, ThumbView
 from .viewer import Viewer
 
@@ -148,6 +149,12 @@ class MainWindow(QMainWindow):
         self.a_mark = act(t("Marca de agua…"), self.edit_watermark)
         self.a_images = act(t("Imágenes…"), self.export_images)
         self.a_docx = act(t("Word (.docx)…"), self.export_docx)
+        self.a_pdfa = act(t("PDF/A para archivar…"), self.export_pdfa)
+        self.a_ocr = act(t("Reconocer texto (OCR)…"), self.recognise, "Ctrl+Shift+R")
+        self.a_sign = act(t("Firmar con certificado…"), self.sign)
+        self.a_verify = act(t("Comprobar firmas digitales"), self.verify)
+        self.a_compare = act(t("Comparar con otro documento…"), self.compare)
+        self.a_batch = act(t("Procesar por lotes…"), self.batch)
         self.a_compress = act(t("PDF comprimido…"), self.export_compressed)
 
         def fill(menu: QMenu, items) -> QMenu:
@@ -157,7 +164,7 @@ class MainWindow(QMainWindow):
 
         bar = self.menuBar()
         self._export_menu = QMenu(t("E&xportar"), self)
-        fill(self._export_menu, [self.a_images, self.a_docx, self.a_compress, self.a_flat])
+        fill(self._export_menu, [self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_pdfa])
         self.a_export = self._export_menu.menuAction()
         icon = QIcon.fromTheme("document-send")
         self.a_export.setIcon(icon if not icon.isNull() else self.style().standardIcon(S.SP_ArrowUp))
@@ -170,6 +177,7 @@ class MainWindow(QMainWindow):
         self._page_menu = fill(bar.addMenu(t("&Páginas")), page_items)
         bar.addMenu(self._annotate_menu)
         fill(bar.addMenu(t("&Marcas")), [self.a_header, self.a_mark])
+        fill(bar.addMenu(t("&Herramientas")), [self.a_ocr, None, self.a_sign, self.a_verify, None, self.a_compare, self.a_batch])
         self._view_menu = fill(bar.addMenu(t("&Ver")), [self.a_in, self.a_out, self.a_real, self.a_fit])
         tools = self.addToolBar(t("Principal"))
         tools.setMovable(False)
@@ -199,7 +207,7 @@ class MainWindow(QMainWindow):
                                 ("note", t("Nota"), ""), ("text", t("Escribir"), "Ctrl+T"),
                                 ("ink", t("Dibujar"), ""), ("image", t("Firma"), ""), None,
                                 ("edit", t("Modificar"), "Ctrl+M"), ("link", t("Enlace"), "Ctrl+K"),
-                                ("redact", t("Censurar"), "")):
+                                ("redact", t("Censurar"), ""), ("field", t("Campo"), "")):
             if item is None:
                 bar.addSeparator()
                 self._annotate_menu.addSeparator()
@@ -229,6 +237,7 @@ class MainWindow(QMainWindow):
         editor.follow.connect(self._follow_link)
         editor.image_action.connect(self._image_action)
         self._tools["edit"].setToolTip(t("Cambiar el texto y las imágenes que ya tiene el PDF"))
+        self._tools["field"].setToolTip(t("Crear un campo de formulario: arrastra para dibujarlo"))
         self._tools["redact"].setToolTip(t("Eliminar de verdad lo que haya debajo, al guardar"))
 
     def _check_fonts(self, row: int, edit) -> None:
@@ -382,7 +391,8 @@ class MainWindow(QMainWindow):
     def _update_actions(self) -> None:
         has_pages, has_rows = bool(self.document.pages), bool(self.thumbs.rows())
         for a in (self.a_save, self.a_save_as, self.a_split, self.a_all, self.a_header, self.a_mark,
-                  self.a_export, self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_protect, self.a_clean):
+                  self.a_export, self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_protect, self.a_clean,
+                  self.a_pdfa, self.a_ocr, self.a_sign, self.a_verify, self.a_compare):
             a.setEnabled(has_pages)
         for a in (self.a_left, self.a_right, self.a_delete, self.a_dup, self.a_extract):
             a.setEnabled(has_rows)
@@ -804,6 +814,9 @@ class MainWindow(QMainWindow):
         if result["incompletas"]:
             notes.append(self.tr("Páginas a las que les puede faltar texto; revísalas: {}").format(
                 ", ".join(map(str, result["incompletas"]))))
+        if result["reconocidas"]:
+            notes.append(self.tr("Páginas escaneadas de las que va el texto reconocido, sin la imagen: {}").format(
+                ", ".join(map(str, result["reconocidas"]))))
         QMessageBox.information(self, title, "\n\n".join(notes))
 
     def export_flat(self) -> None:
@@ -832,6 +845,126 @@ class MainWindow(QMainWindow):
         text = (self.tr("De {} a {} ({:.0%} menos).").format(size(before), size(after), 1 - after / before)
                 if after < before else self.tr("Este PDF ya no se puede reducir más: se ha guardado igual."))
         QMessageBox.information(self, title, text)
+
+    def export_pdfa(self) -> None:
+        title = self.tr("Exportar PDF/A")
+        if self._confirm_losses(self.document.pages):
+            path, done = self._export_file(title, f"{self.stem} (PDF-A).pdf", ".pdf", self.tr("Creando PDF/A…"),
+                                           convert.to_pdfa)
+            if done:
+                self.statusBar().showMessage(self.tr("Guardado en {}").format(path), 6000)
+
+    # --- herramientas ------------------------------------------------------------------
+    def recognise(self) -> None:
+        title = self.tr("Reconocer texto")
+        self.viewer.editor.finish()
+        installed = ocr.languages()
+        if not installed:
+            QMessageBox.information(self, title, ocr.MISSING)
+            return
+        rows = self.thumbs.rows()
+        dialog = OcrDialog(installed, len(rows), self)
+        if not dialog.exec():
+            return
+        everything = dialog.scanned.isChecked()
+        refs = [(i, r) for i, r in enumerate(self.document.pages) if everything or i in rows]
+        layers = self._try(title, self.tr("Reconociendo texto…"), ocr.recognise, refs, self.session.sources,
+                           dialog.languages.value(), self.session.new_path(".pdf"), everything)
+        if layers is None:
+            return
+        if not layers:
+            QMessageBox.information(self, title, self.tr("No hay páginas escaneadas con texto que reconocer.")
+                                    if everything else self.tr("No se ha encontrado texto nuevo en esas páginas."))
+            return
+        self.document.set_layers(layers)
+        self._content_changed()
+        self.statusBar().showMessage(self.tr("Texto reconocido en {} páginas. Se conserva al guardar.").format(len(layers)), 8000)
+
+    _last_certificate = ""  # solo la ruta, y solo durante esta sesión
+
+    def sign(self) -> None:
+        title = self.tr("Firmar con certificado")
+        dialog = SignDialog(lambda *a: self._run(self.tr("Leyendo el certificado…"), sign.read_certificate, *a),
+                            max(0, self._current_page), len(self.document.pages), self._last_certificate, self)
+        if not dialog.exec():
+            return
+        options = dialog.value()
+        self._last_certificate = options.path
+        if not self._confirm_losses(self.document.pages):
+            return
+        path, done = self._export_file(title, self.tr("{} (firmado).pdf").format(self.stem), ".pdf",
+                                       self.tr("Firmando…"), sign.sign, options)
+        if done:
+            QMessageBox.information(self, title, self.tr(
+                "Firmado y guardado en {}.\n\nCualquier cambio posterior en ese fichero invalidará la firma.").format(path))
+
+    def verify(self) -> None:
+        """Firmas de los PDF tal como se abrieron, sin los cambios hechos después."""
+        title = self.tr("Firmas digitales")
+        lines = []
+        for sid in dict.fromkeys(r.source for r in self.document.pages if r.source is not None):
+            if self.session.infos[sid].signed:
+                found = self._try(title, self.tr("Comprobando firmas…"), sign.verify, self.session.sources[sid])
+                if found is None:
+                    return
+                lines += [f"{self.session.sources[sid].name}\n" + self._describe_signature(s) for s in found]
+        QMessageBox.information(self, title, "\n\n".join(lines) + "\n\n" + self.tr(
+            "Sin conexión no se puede saber si un certificado ha sido revocado.") if lines else
+            self.tr("El documento no tiene firmas digitales."))
+
+    def _describe_signature(self, s: sign.Signature) -> str:
+        t = self.tr
+        if s.error:
+            state = t("✗ No se ha podido comprobar: {}").format(s.error)
+        elif not s.intact:
+            state = t("✗ No válida: el contenido firmado se ha modificado.")
+        elif s.changes:
+            state = t("✗ El documento se ha cambiado después de firmarlo.")
+        elif not s.whole:
+            state = t("✓ Lo firmado está intacto. Después solo se han añadido firmas o rellenado campos.")
+        else:
+            state = t("✓ El documento no ha cambiado desde que se firmó.")
+        who = (t("Certificado emitido por una autoridad reconocida por este equipo: {}") if s.trusted
+               else t("Identidad sin confirmar: este equipo no reconoce al emisor, {}")).format(s.issuer)
+        when = f"{s.when.astimezone():%d/%m/%Y %H:%M}" if s.when else "?"
+        return "\n".join((t("Firmado por {}, el {} según el firmante").format(s.signer, when), state, *(() if s.error else (who,))))
+
+    def compare(self) -> None:
+        title = self.tr("Comparar")
+        path, _ = QFileDialog.getOpenFileName(self, self.tr("Comparar con…"), self._folder(), OPEN_FILTER)
+        other = path and self._load(path)
+        if not other:
+            return
+        names = self.stem or self.tr("actual"), Path(path).stem
+        report = self.session.new_path(".pdf")
+        changes = self._try(title, self.tr("Comparando…"), compare.compare, self._content(),
+                            self.session.sources[other[0].source], report, names)
+        info = changes and self._try(title, self.tr("Comparando…"), engine.inspect, report)
+        if info:
+            pages = self.session.add(report, title, "", info)
+            self._compare_window = CompareWindow(Renderer(self.session, 120_000_000, self), report, pages, changes, names, self)
+            self._compare_window.show()
+
+    def batch(self) -> None:
+        title = self.tr("Procesar por lotes")
+        dialog = BatchDialog(ocr.languages(), self._folder(), self)
+        if not dialog.exec():
+            return
+        folder = dialog.folder.text()
+        result = self._try(title, self.tr("Procesando…"), batch.run, dialog.files.paths(), dialog.recipe(), folder,
+                           dialog.password.text(), folder=folder)
+        if result is None:
+            return
+        bad = [r for r in result if r.error]
+        box = QMessageBox(QMessageBox.Icon.Warning if bad else QMessageBox.Icon.Information, title,
+                          self.tr("Procesados {} de {} ficheros. Resultados en {}").format(
+                              len(result) - len(bad), len(result), folder), parent=self)
+        notes = [f"{os.path.basename(r.path)}: {r.error or r.notes}" for r in result if r.error or r.notes]
+        if notes:
+            box.setInformativeText("\n".join(notes[:8]))
+        if len(notes) > 8:
+            box.setDetailedText("\n".join(notes))
+        box.exec()
 
     # --- cierre y arrastre sobre la ventana -------------------------------------------
     def _confirm_discard(self) -> bool:

@@ -1,6 +1,6 @@
 # Plan: app de escritorio offline para PDF
 
-Estado (2026-12-22): fases 0 a 4 hechas. Resultados en las secciones 8 a 12.
+Estado (2026-12-22): fases 0 a 5 hechas. Resultados en las secciones 8 a 13.
 
 ## 1. Principios
 
@@ -19,7 +19,8 @@ Estado (2026-12-22): fases 0 a 4 hechas. Resultados en las secciones 8 a 12.
 | Estructura PDF | pikepdf (qpdf) | MPL-2.0 | reparar, cifrar, linearizar, metadatos |
 | PDF → DOCX | pdf2docx | MIT | conversión editable |
 | DOCX/ODT/PPTX/XLSX → PDF | LibreOffice en modo `--headless` | proceso externo | conversión |
-| OCR | OCRmyPDF + Tesseract (spa, glg, eng) | MPL-2.0 / Apache-2.0 | escaneados con texto buscable |
+| OCR | Tesseract (spa, glg, eng), proceso externo | Apache-2.0 | escaneados con texto buscable |
+| PDF/A | Ghostscript, proceso externo | AGPL | archivo a largo plazo |
 | Firma digital | pyHanko | MIT | certificados .p12, validación |
 
 **Por qué no Electron/Tauri:** los motores buenos para esto son de Python o C. Con una interfaz web habría que mantener igualmente un proceso Python detrás, más el puente entre ambos.
@@ -42,12 +43,15 @@ src/euamopdf/
     engine.py      PyMuPDF: abrir, dibujar, rellenar, anotar, componer, guardar
     content.py     texto e imágenes que ya tiene el PDF, censura
     convert.py     imágenes, Office, Word, compresión
+    ocr.py         reconocer texto con Tesseract
+    sign.py        firmar y comprobar firmas
+    compare.py     informe de diferencias entre dos PDF
+    batch.py       lotes y recetas
     progress.py    avance de la tarea en curso
   session.py     copias privadas de los PDF abiertos
   workers.py     procesos aparte para el motor
   ui/            ventana, miniaturas, visor, cola de render
 tests/
-(fases siguientes: core/ocr, sign; cli.py)
 ```
 
 Decisiones clave:
@@ -166,3 +170,14 @@ Consecuencias para el diseño:
 - **Dibujos:** uno con curvas o muchos trazos se elimina entero aunque la censura solo lo toque, junto con los que haya dentro de su recuadro (se ve en la vista previa). Los fondos, marcos y líneas sencillas tapados en parte se conservan bajo el negro.
 - **Límites:** el texto no se reparte entre líneas (uno más largo se sale por la derecha), y no se cambian textos inclinados ni los que forman parte de una imagen.
 - **Pendiente:** buscar y censurar todas las apariciones.
+
+## 13. Resultados de la fase 5
+
+- **OCR:** se llama a Tesseract directamente, sin OCRmyPDF. El texto es una capa invisible que se añade como una edición más: se deshace y no cambia el aspecto. Las palabras se recolocan con las cajas del hOCR, porque la capa que genera Tesseract las hace más cortas: al censurar una quedaba a la vista su última letra.
+- **OCR, límites:** una página boca abajo con poco texto puede salir mal si no se gira antes. Al pasar a Word una página reconocida va el texto, sin la imagen.
+- **Firma:** pyHanko, formato PAdES, visible o invisible. Una segunda firma conserva la primera. Comprobado también con Poppler (`pdfsig`). Sin conexión no hay sello de tiempo ni consulta de revocación; la confianza se mira en las autoridades del sistema. Falta probar con un certificado real (FNMT, DNIe exportado).
+- **Comparar:** empareja páginas, marca palabras quitadas y añadidas, y, si el texto es igual, lo que se ve distinto. En el peor caso probado (300 páginas, todas distintas) tarda 25 s.
+- **PDF/A-2b:** con Ghostscript. Los 7 ficheros probados pasan veraPDF 1.30. Fija campos y anotaciones, no admite contraseña y puede ocupar bastante más (uno pasó de 3,6 a 10,3 MB).
+- **Crear campos:** texto, varias líneas, casilla y lista. Se pueden rellenar en la app tras guardar y volver a abrir. Faltan los grupos de opciones.
+- **Lotes:** recetas en JSON en la carpeta de configuración; también desde la terminal (`--lote`). Un fichero que falla no detiene a los demás y nunca se pisa nada.
+- **Pendiente, sin fase asignada:** buscar texto, imprimir, recortar, varias páginas por hoja, tablas a CSV, extraer imágenes en bloque.

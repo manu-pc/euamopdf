@@ -106,7 +106,7 @@ def report_pdf(tmp_path_factory):
 def test_docx_keeps_structure(report_pdf, tmp_path):
     content = load(report_pdf)
     out = str(tmp_path / "o.docx")
-    assert convert.to_docx(content, out, True) == {"imagen": [], "sin_texto": [], "incompletas": []}
+    assert convert.to_docx(content, out, True) == {"imagen": [], "sin_texto": [], "incompletas": [], "reconocidas": []}
     d = docx.Document(out)
     style = {p.text.strip(): p.style.name for p in d.paragraphs if p.text.strip()}
     assert style["Informe anual"] == "Heading 1" and style["Introducción"].startswith("Heading")

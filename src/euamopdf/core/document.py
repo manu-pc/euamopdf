@@ -183,6 +183,12 @@ class Document:
         old = self.pages[row].edits
         self._set_edits(row, (*(e for i, e in enumerate(old) if i != drop), *new), label)
 
+    def set_layers(self, layers: dict[int, Edit]) -> None:
+        """Capas de texto reconocido, una por página, en un solo paso."""
+        self._set("reconocer texto", (
+            replace(p, edits=(*(e for e in p.edits if e.kind != "ocr"), layers[i])) if i in layers else p
+            for i, p in enumerate(self.pages)))
+
     def change_edit(self, row: int, i: int, edit: Edit | None) -> None:
         """Sustituye la anotación `i`, o la borra si `edit` es None."""
         old = self.pages[row].edits

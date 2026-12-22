@@ -13,8 +13,9 @@ from ..core.edits import (NOTE_SIZE, TEXT_MARKS, Edit, Field, Link, PageInfo, fr
 from .dialogs import LinkDialog
 
 SELECT = "select"
-AREA = (*TEXT_MARKS, "redact", "link")  # se aplican a palabras o a un rectángulo
+AREA = (*TEXT_MARKS, "redact", "link", "field")  # se aplican a palabras o a un rectángulo
 PICTURES = ("image", "reimage")
+SIZABLE = (*PICTURES, "field")
 HANDLE = 9
 INK_WIDTH = 2.0
 
@@ -54,7 +55,7 @@ class Editor(QObject):
         self.finish()
         chosen = self.words
         self.tool = tool
-        if tool in AREA and chosen:  # con texto ya seleccionado, se marca directamente
+        if tool in AREA and tool != "field" and chosen:  # con texto ya seleccionado, se marca directamente
             self._mark_words(*chosen)
             self.tool_finished.emit()
         keep = self.selected if tool == SELECT else None  # lo recién colocado queda listo para ajustar
@@ -180,7 +181,7 @@ class Editor(QObject):
 
     def _on_handle(self, pos: QPointF) -> bool:
         edit = self.selected_edit()
-        if not edit or edit.kind not in PICTURES:
+        if not edit or edit.kind not in SIZABLE:
             return False
         corner = self._view_rect(self.selected[0], edit.box).bottomRight()
         return (pos - corner).manhattanLength() <= 2 * HANDLE
@@ -235,7 +236,7 @@ class Editor(QObject):
             self._stroke = [p]
             info = self.info(row)
             # Censurar o enlazar una zona libre: solo se eligen palabras si se empieza sobre una.
-            self._free = self.tool in ("redact", "link") and not any(
+            self._free = self.tool == "field" or self.tool in ("redact", "link") and not any(
                 w[0] <= p[0] <= w[2] and w[1] <= p[1] <= w[3] for w in (info.words if info else ()))
 
     def move(self, pos: QPointF) -> None:
@@ -295,6 +296,11 @@ class Editor(QObject):
             return
         self._press = None
         row, i = self.selected
+        if edit.kind == "field":
+            if new := self._ask_field(edit.field):
+                self.document.change_edit(row, i, replace(edit, field=new))
+                self._touch()
+            return
         if edit.kind == "note":
             text, ok = QInputDialog.getMultiLineText(self.viewer, self.tr("Nota"), self.tr("Texto de la nota:"), edit.text)
             if ok and text.strip():
@@ -476,10 +482,26 @@ class Editor(QObject):
         if self.tool == "link":
             if dialog := self._ask_link(None):
                 self._add(row, self._link_edit(rects, dialog), self.tr("enlace"))
+        elif self.tool == "field":
+            taken = self._field_names()
+            name = next(f"campo {n}" for n in range(1, 10000) if f"campo {n}" not in taken)
+            if field := self._ask_field(Field(name, "text", (0.0,) * 4, "")):
+                self._add(row, Edit("field", rects, field=field, turn=self.document.pages[row].rotation), self.tr("crear campo"))
         elif self.tool == "redact":
             self._add(row, Edit("redact", rects), self.tr("censurar"))
         else:
             self._add(row, Edit(self.tool, rects, self.colors[self.tool]), self.tr("marcar texto"))
+
+    def _field_names(self) -> set[str]:
+        """Nombres en uso, hasta donde se sabe: los de páginas aún sin ver se distinguen al guardar."""
+        names = {e.field.name for r in self.document.pages for e in r.edits if e.kind == "field"}
+        return names | self.viewer.renderer.field_names()
+
+    def _ask_field(self, field: Field) -> Field | None:
+        from .tools import FieldDialog  # tools usa el visor
+
+        dialog = FieldDialog(field, self._field_names() - {field.name}, self.viewer)
+        return dialog.value() if dialog.exec() else None
 
     @staticmethod
     def _text_edit(ref, turn: int, x: float, y: float, text: str, size: float, color: str) -> Edit:
@@ -499,6 +521,8 @@ class Editor(QObject):
         ref = self.document.pages[row]
         x0, y0, x1, y1 = turn_rect(to_screen, ref.size, ref.rotation, edit.rects[0])
         cx, cy = to_screen(ref.size, ref.rotation, corner)
+        if edit.kind == "field":
+            return turn_rect(from_screen, ref.size, ref.rotation, (x0, y0, max(cx, x0 + 8), max(cy, y0 + 8)))
         k = max((cx - x0) / (x1 - x0), (cy - y0) / (y1 - y0), 12 / (x1 - x0))
         return turn_rect(from_screen, ref.size, ref.rotation, (x0, y0, x0 + (x1 - x0) * k, y0 + (y1 - y0) * k))
 
@@ -702,6 +726,6 @@ class Editor(QObject):
             rect = self._view_rect(row, box).adjusted(-2, -2, 2, 2)
             p.setPen(QPen(blue, 1.5, Qt.PenStyle.DashLine))
             p.drawRect(rect)
-            if edit.kind in PICTURES:
+            if edit.kind in SIZABLE:
                 p.fillRect(QRectF(rect.right() - HANDLE / 2, rect.bottom() - HANDLE / 2, HANDLE, HANDLE), blue)
         p.restore()

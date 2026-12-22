@@ -11,7 +11,12 @@ En desarrollo. Por ahora permite:
 - poner enlaces y editar los marcadores;
 - proteger con contraseña y quitar los metadatos;
 - abrir imágenes y documentos de oficina (estos, con LibreOffice instalado) como PDF;
-- exportar a imágenes, a Word y a PDF comprimido o aplanado.
+- exportar a imágenes, a Word, a PDF comprimido o aplanado y a PDF/A;
+- reconocer el texto de páginas escaneadas (OCR);
+- firmar con certificado (`.p12`) y comprobar firmas;
+- crear campos de formulario;
+- comparar dos documentos;
+- procesar muchos ficheros con una misma receta.
 
 El resto del plan está en [PLAN.md](PLAN.md).
 
@@ -21,6 +26,20 @@ Necesita [uv](https://docs.astral.sh/uv/) y, en X11, la librería `libxcb-cursor
 
 ```
 uv run euamopdf [fichero.pdf ...]
+```
+
+Programas opcionales, que se usan si están instalados:
+
+| Para | Hace falta |
+|---|---|
+| Reconocer texto | Tesseract: `sudo apt install tesseract-ocr tesseract-ocr-spa tesseract-ocr-glg` |
+| Abrir documentos de oficina | LibreOffice |
+| Crear PDF/A | Ghostscript |
+
+Las recetas de los lotes también sirven sin abrir la ventana:
+
+```
+uv run euamopdf --lote receta.json --salida carpeta fichero.pdf ...
 ```
 
 ## Pruebas

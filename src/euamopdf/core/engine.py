@@ -17,7 +17,8 @@ import pymupdf
 
 from . import content as original
 from .document import Content, PageRef, Source
-from .edits import TEXT_MARKS, Bookmark, Edit, Field, Link, PageInfo, Protection
+from .edits import (TEXT_MARKS, Bookmark, Edit, Field, Link, PageInfo, Protection, from_screen,
+                    turn_rect)
 from .marks import PageMarks
 from .progress import report
 
@@ -79,14 +80,23 @@ def _cached(source: Source) -> pymupdf.Document:
 def render(source: Source, index: int, rotation: int, scale: float, edits: tuple[Edit, ...] = (),
            values: tuple[tuple[str, str], ...] = ()) -> tuple[int, int, int, bytes]:
     """Devuelve (ancho, alto, bytes por fila, RGB)."""
+    edits = tuple(e for e in edits if e.kind != "ocr")  # no se ve
+    with edited(source, index, edits, values) as page:
+        return _pixels(page, rotation, scale)
+
+
+@contextmanager
+def edited(source: Source, index: int, edits: tuple[Edit, ...], values: tuple = ()) -> Iterator[pymupdf.Page]:
+    """Página suelta con los mismos cambios que se harán al guardar."""
     doc = _cached(source)
     if not edits and not values:
-        return _pixels(doc[index], rotation, scale)
-    with pymupdf.open() as copy:  # página suelta con los mismos cambios que se harán al guardar
+        yield doc[index]
+        return
+    with pymupdf.open() as copy:
         copy.insert_pdf(doc, from_page=index, to_page=index, links=False, annots=True, widgets=True)
         _fill(copy[0], dict(values))
         _apply_edits(copy[0], edits)
-        return _pixels(copy[0], rotation, scale)
+        yield copy[0]
 
 
 def render_blank(size: tuple[float, float], rotation: int, scale: float,
@@ -221,7 +231,7 @@ def _apply_edits(page: pymupdf.Page, edits: Sequence[Edit], where: dict | None =
     original.apply_text(page, [e for e in edits if e.kind == "retext"], back, tuple(size), place)
     page = original.apply_images(page, [e for e in edits if e.kind == "reimage"], back, place)
     page.wrap_contents()
-    _add_edits(page, [e for e in edits if e.kind in ("text", "image")], back, turn, where)
+    _add_edits(page, [e for e in edits if e.kind in ("ocr", "text", "image")], back, turn, where)
     fields = False
     hidden = [r for e in edits if e.kind == "redact" for r in e.rects]
     if hidden:
@@ -231,7 +241,7 @@ def _apply_edits(page: pymupdf.Page, edits: Sequence[Edit], where: dict | None =
             raise PdfError("No se ha podido eliminar todo el texto de una zona censurada. "
                            "No se ha guardado nada.") from None
         page = doc[number]
-    _add_edits(page, [e for e in edits if e.kind in (*TEXT_MARKS, "note", "ink", "link")], back, turn, where)
+    _add_edits(page, [e for e in edits if e.kind in (*TEXT_MARKS, "note", "ink", "link", "field")], back, turn, where)
     page.set_rotation(turn)
     return fields
 
@@ -263,6 +273,11 @@ def _add_edits(page: pymupdf.Page, edits: Sequence[Edit], back: pymupdf.Matrix, 
                 elif where and e.page in where:
                     page.insert_link({"kind": pymupdf.LINK_GOTO, "from": box, "page": where[e.page],
                                       "to": pymupdf.Point(0, 0)})
+        elif e.kind == "field":
+            _add_field(page, e.field, boxes[0], (turn + e.turn) % 360)
+        elif e.kind == "ocr":
+            with pymupdf.open(e.path) as layer:
+                _place(page, boxes[0], layer, e.page[1], (turn + e.turn) % 360)
         elif e.kind == "ink":
             strokes = [[tuple(pymupdf.Point(p) * back) for p in (s if len(s) > 1 else s * 2)] for s in e.strokes]
             annot = page.add_ink_annot(strokes)
@@ -307,7 +322,59 @@ def _on_state(widget: pymupdf.Widget) -> str:
     return next((s for s in states if s != "Off"), "Yes")
 
 
-def page_info(source: Source, index: int) -> PageInfo:
+def _add_field(page: pymupdf.Page, field: Field, box: pymupdf.Rect, turn: int) -> None:
+    w = pymupdf.Widget()
+    w.field_type = next(k for k, v in _KINDS.items() if v == field.kind)
+    w.field_name = w.field_label = field.name
+    w.rect = box
+    w.border_width, w.border_color = 0.7, (0.45, 0.45, 0.45)
+    w.text_font, w.text_color = "Helv", (0, 0, 0)
+    height = box.width if turn % 180 else box.height
+    w.text_fontsize = 0 if field.kind == "check" else 11 if field.multiline else max(6, min(12, height * 0.6))
+    if field.multiline:
+        w.field_flags = pymupdf.PDF_TX_FIELD_IS_MULTILINE
+    if field.kind == "combo":
+        w.choice_values = [label for _, label in field.choices]
+        w.field_flags = pymupdf.PDF_CH_FIELD_IS_COMBO
+    w.text_maxlen = field.max_length
+    w.field_value = field.value == "Yes" if field.kind == "check" else field.value
+    page.add_widget(w)
+    if turn:  # que se lea derecho en una página girada
+        xref = [x[0] for x in page.annot_xrefs()][-1]
+        page.parent.xref_set_key(xref, "MK/R", str(turn))
+        next(x for x in page.widgets() if x.xref == xref).update()
+
+
+def _unique_names(doc: pymupdf.Document, refs: Sequence[PageRef]) -> Sequence[PageRef]:
+    """Dos campos con el mismo nombre serían uno solo: se distinguen los de páginas duplicadas."""
+    if not any(e.kind == "field" for r in refs for e in r.edits):
+        return refs
+    used = {w.field_name for page in doc for w in page.widgets()}
+
+    def unique(e: Edit) -> Edit:
+        if e.kind != "field":
+            return e
+        name, n = e.field.name, 2
+        while name in used:
+            name, n = f"{e.field.name} {n}", n + 1
+        used.add(name)
+        return replace(e, field=replace(e.field, name=name))
+    return [replace(r, edits=tuple(map(unique, r.edits))) for r in refs]
+
+
+def _layer_words(layer: Edit, size: tuple[float, float], line: int) -> list[tuple]:
+    """Palabras reconocidas, en coordenadas de la página de origen."""
+    with pymupdf.open(layer.path) as doc:
+        page = doc[layer.page[1]]
+        w, h = (size[1], size[0]) if layer.turn % 180 else size
+        kx, ky = w / page.rect.width, h / page.rect.height
+        lines: dict[tuple[int, int], int] = {}
+        return [(*turn_rect(from_screen, size, layer.turn, (x0 * kx, y0 * ky, x1 * kx, y1 * ky)), word,
+                 lines.setdefault((block, row), line + len(lines)))
+                for x0, y0, x1, y1, word, block, row, _ in page.get_text("words")]
+
+
+def page_info(source: Source, index: int, layer: Edit | None = None) -> PageInfo:
     page = _cached(source)[index]
     m = page.rotation_matrix
 
@@ -315,6 +382,8 @@ def page_info(source: Source, index: int) -> PageInfo:
         return tuple((pymupdf.Rect(rect) * m).normalize())
     lines: dict[tuple[int, int], int] = {}
     words = tuple((*seen(w[:4]), w[4], lines.setdefault((w[5], w[6]), len(lines))) for w in page.get_text("words"))
+    if layer:
+        words += tuple(_layer_words(layer, tuple(page.rect.br), len(lines)))
     fields = []
     for w in page.widgets():
         kind = _KINDS.get(w.field_type)
@@ -582,6 +651,7 @@ def _compose(content: Content, out: str) -> None:
 
     _select(doc, physical)
     where, fields_gone = _positions(refs), False
+    refs = _unique_names(doc, refs)
     for pos, r in enumerate(refs):
         if r.edits:
             fields_gone |= _apply_edits(doc[pos], r.edits, where)

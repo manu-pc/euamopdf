@@ -16,7 +16,8 @@ NOTE_SIZE = 20.0
 
 @dataclass(frozen=True)
 class Edit:
-    # Añadidos: uno de TEXT_MARKS, "note", "text", "ink", "image" o "link".
+    # Añadidos: uno de TEXT_MARKS, "note", "text", "ink", "image", "link", "field" (campo de
+    # formulario) u "ocr" (capa de texto invisible: página `page[1]` del PDF `path`).
     # Cambios sobre lo que ya había: "retext" (línea), "reimage" (imagen), "redact" (censura)
     # y "unlink" (enlace quitado).
     kind: str
@@ -29,12 +30,13 @@ class Edit:
     path: str = ""  # imagen, en la carpeta de la sesión
     old: str = ""  # retext: texto original de la línea
     origin: Rect | None = None  # reimage: dónde estaba la imagen; sin `rects`, se elimina
+    field: Field | None = None  # field: sus propiedades; el sitio va en `rects`
     page: tuple[int | None, int] | None = None  # link: página de destino; si no, la dirección va en `text`
 
     @property
     def visible(self) -> bool:
         """Se puede señalar en la página (una imagen eliminada, no)."""
-        return bool(self.strokes or self.rects) and self.kind != "unlink"
+        return bool(self.strokes or self.rects) and self.kind not in ("unlink", "ocr")
 
     @property
     def movable(self) -> bool:

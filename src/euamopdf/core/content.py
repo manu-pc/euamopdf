@@ -42,6 +42,8 @@ def _lines(page: pymupdf.Page, seen: pymupdf.Matrix) -> list[tuple[Rect, list[_C
                 continue
             chars, area = [], pymupdf.EMPTY_RECT()
             for s in line["spans"]:
+                if not s.get("alpha", 255):  # capa invisible de un reconocimiento de texto
+                    continue
                 for ch in s["chars"]:
                     o = pymupdf.Point(ch["origin"]) * seen
                     box = (pymupdf.Rect(ch["bbox"]) * seen).normalize()
