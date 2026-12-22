@@ -4,10 +4,10 @@ import time
 
 import pymupdf
 import pytest
-from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QPoint, QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
-from euamopdf.ui.window import MainWindow
+from euamopdf.ui.window import Cancelled, MainWindow
 
 
 @pytest.fixture(scope="session")
@@ -78,6 +78,33 @@ def test_renders_and_survives_worker_crash(win, app, make_pdf):
     win.thumbs.select([1])
     win.a_left.trigger()
     wait(app, lambda: len(r._cache) > before)
+
+
+def test_cancel_cleans_up(win, app, make_pdf, tmp_path):
+    import _slow
+    folder = tmp_path / "destino"
+    folder.mkdir()
+    QTimer.singleShot(1500, lambda: app.activeModalWidget().findChild(QPushButton).click())
+    start = time.time()
+    with pytest.raises(Cancelled):
+        win._run("Lento", _slow.never_ends, str(folder), folder=str(folder))
+    assert time.time() - start < 10 and os.listdir(folder) == []
+    win.open_files([make_pdf("a", 1)])  # el siguiente trabajo arranca otro proceso
+    assert len(win.document.pages) == 1
+
+
+def test_open_image_with_marks(win, app, tmp_path):
+    from PIL import Image
+
+    from euamopdf.core.marks import HeaderFooter
+    path = tmp_path / "foto.png"
+    Image.new("RGB", (200, 100), "red").save(path)
+    win.open_files([str(path)])
+    assert win.path is None and win.isWindowModified() and win.stem == "foto"
+    win._change_marks(win.document.set_header, HeaderFooter())
+    out = str(tmp_path / "out.pdf")
+    assert win._save_to(out) and texts(out) == ["1"]
+    wait(app, lambda: {k[0] for k in win._page_renderer._cache} == {"page", "marks"})
 
 
 def test_drop_position(win, app, make_pdf):

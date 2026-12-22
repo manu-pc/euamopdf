@@ -1,5 +1,6 @@
 import pytest
 
+from euamopdf.core.marks import HeaderFooter, Marks, Watermark, resolve_all, roman
 from euamopdf.core.document import Document, PageRef, every_n, parse_ranges
 
 
@@ -58,3 +59,15 @@ def test_ranges():
         with pytest.raises(ValueError):
             parse_ranges(bad, 9)
     assert every_n(5, 2) == [[0, 1], [2, 3], [4]]
+
+
+def test_numbers_follow_order_and_undo():
+    d = doc(4)
+    d.set_header(HeaderFooter(("", "", "", "", "{n}/{total}", ""), style="i", start=3, skip=1))
+    shown = [[m[1] for m in d.page_marks(i)] for i in range(4)]
+    assert shown == [[], ["iii/v"], ["iv/v"], ["v/v"]]
+    d.set_watermark(Watermark("X"))
+    d.undo(); d.undo()
+    assert d.marks == Marks() and not d.dirty
+    assert resolve_all(Marks(), 2) == [(), ()]
+    assert [roman(n) for n in (4, 9, 14, 1999)] == ["IV", "IX", "XIV", "MCMXCIX"]

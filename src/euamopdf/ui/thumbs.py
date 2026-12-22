@@ -5,11 +5,13 @@ from PySide6.QtCore import QAbstractListModel, QItemSelectionModel, QMimeData, Q
 from PySide6.QtGui import QColor, QDrag, QPainter, QPen
 from PySide6.QtWidgets import QAbstractItemView, QListView, QStyle, QStyledItemDelegate
 
+from ..core.convert import IMAGES, OFFICE
 from ..core.document import Document, PageRef
 from .render import Renderer
 
 BOX = QSize(130, 170)
 CELL = QSize(154, 204)
+OPENABLE = (".pdf", *IMAGES, *OFFICE)
 MIME = "application/x-euamopdf-pages"
 
 
@@ -68,6 +70,9 @@ class PageDelegate(QStyledItemDelegate):
         elif self._renderer.failed(ref, scale * ratio):
             p.setPen(QColor("#b00020"))
             p.drawText(page, Qt.AlignmentFlag.AlignCenter, self.tr("ilegible"))
+        layer = self._renderer.get_marks(ref, index.model().document.page_marks(index.row()), scale * ratio)
+        if layer:
+            p.drawPixmap(page, layer)
         p.setPen(QColor(0, 0, 0, 70))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(page.adjusted(0, 0, -1, -1))
@@ -139,12 +144,12 @@ class ThumbView(QListView):
         return self.model().rowCount()
 
     @staticmethod
-    def pdf_paths(mime: QMimeData) -> list[str]:
+    def file_paths(mime: QMimeData) -> list[str]:
         return [u.toLocalFile() for u in mime.urls()
-                if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")]
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(OPENABLE)]
 
     def _accepts(self, event) -> bool:
-        return (event.source() is self and event.mimeData().hasFormat(MIME)) or bool(self.pdf_paths(event.mimeData()))
+        return (event.source() is self and event.mimeData().hasFormat(MIME)) or bool(self.file_paths(event.mimeData()))
 
     def dragEnterEvent(self, event) -> None:
         event.setAccepted(self._accepts(event))
@@ -169,7 +174,7 @@ class ThumbView(QListView):
         if event.source() is self:
             self.moved.emit(self.rows(), at)
         else:
-            self.files_dropped.emit(self.pdf_paths(event.mimeData()), at)
+            self.files_dropped.emit(self.file_paths(event.mimeData()), at)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)

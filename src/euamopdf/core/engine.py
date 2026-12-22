@@ -2,17 +2,22 @@
 (ver workers.py), así que solo reciben y devuelven datos serializables."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
 import tempfile
 from collections import OrderedDict, defaultdict
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
 
 from .document import PageRef, Source
+from .marks import PageMarks
+from .progress import report
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 pymupdf.TOOLS.mupdf_display_warnings(False)
@@ -73,6 +78,79 @@ def render(source: Source, index: int, rotation: int, scale: float) -> tuple[int
         scale *= (MAX_PIXELS / area) ** 0.5
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale).prerotate(rotation), alpha=False)
     return pix.width, pix.height, pix.stride, bytes(pix.samples)
+
+
+_fonts: dict[str, pymupdf.Font] = {}
+
+
+def _font(text: str) -> pymupdf.Font:
+    """Helvetica incluida en el motor; para otros alfabetos, su fuente universal."""
+    for name in ("helv", "cjk"):
+        font = _fonts.setdefault(name, pymupdf.Font(name)) if name not in _fonts else _fonts[name]
+        if all(font.has_glyph(ord(c)) for c in text):
+            break
+    return font
+
+
+def _rgb(color: str) -> tuple[float, ...]:
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def _draw_marks(page: pymupdf.Page, marks: PageMarks) -> None:
+    """Dibuja en una página sin girar del tamaño con el que se ve la de destino."""
+    w, h = page.rect.width, page.rect.height
+    for kind, text, *args in marks:
+        font = _font(text)
+        writer = pymupdf.TextWriter(page.rect)
+        if kind == "text":
+            slot, size, margin, color = args
+            edge, align = slot.split("-")
+            width = font.text_length(text, size)
+            x = {"left": margin, "center": (w - width) / 2, "right": w - margin - width}[align]
+            y = margin + size * 0.75 if edge == "top" else h - margin
+            writer.append((x, y), text, font=font, fontsize=size)
+            writer.write_text(page, color=_rgb(color))
+        else:
+            opacity, color, diagonal = args
+            room = 0.75 * (w * w + h * h) ** 0.5 if diagonal else 0.85 * w
+            size = min(room / max(font.text_length(text, 1), 0.01), min(w, h) / 4)
+            center = pymupdf.Point(w / 2, h / 2)
+            writer.append((w / 2 - font.text_length(text, size) / 2, h / 2 + size * 0.35), text,
+                          font=font, fontsize=size)
+            angle = math.degrees(math.atan2(h, w)) if diagonal else 0
+            writer.write_text(page, color=_rgb(color), opacity=opacity,
+                              morph=(center, pymupdf.Matrix(1, 1).prerotate(angle)))
+
+
+def render_marks(size: tuple[float, float], marks: PageMarks, scale: float) -> tuple[int, int, int, bytes]:
+    """Solo las marcas, sobre fondo transparente (RGBA premultiplicado)."""
+    scale = min(scale, (MAX_PIXELS / (size[0] * size[1])) ** 0.5)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=size[0], height=size[1])
+        _draw_marks(page, marks)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=True)
+        return pix.width, pix.height, pix.stride, bytes(pix.samples)
+
+
+def _apply_marks(doc: pymupdf.Document, marks: Sequence[PageMarks]) -> None:
+    if not any(marks):
+        return
+    layer = pymupdf.open()
+    where = []
+    for pos, items in enumerate(marks):
+        if items:
+            rect = doc[pos].rect
+            _draw_marks(layer.new_page(width=rect.width, height=rect.height), items)
+            where.append(pos)
+    layer.subset_fonts()
+    for i, pos in enumerate(where):
+        page = doc[pos]
+        page.wrap_contents()  # el contenido original puede dejar la escala cambiada
+        turn = page.rotation
+        page.set_rotation(0)  # show_pdf_page se descoloca si hay giro y recorte a la vez
+        page.show_pdf_page(page.rect, layer, i, rotate=turn)
+        page.set_rotation(turn)
+    layer.close()
 
 
 def _toc(refs: list[PageRef], sources: dict[int, Source]) -> list[list]:
@@ -175,7 +253,7 @@ def _select(doc: pymupdf.Document, order: list[int]) -> None:
         doc.xref_set_key(root, "AcroForm", f"{form} 0 R")
 
 
-def _compose(refs: list[PageRef], sources: dict[int, Source], out: str) -> None:
+def _compose(refs: Sequence[PageRef], sources: dict[int, Source], out: str, marks: Sequence[PageMarks]) -> None:
     # Cada grupo es (origen, nº de aparición): así una página duplicada es una copia
     # independiente, y los enlaces internos entre páginas del mismo origen se conservan.
     groups: dict[tuple[int, int], dict[int, int]] = {}
@@ -215,56 +293,110 @@ def _compose(refs: list[PageRef], sources: dict[int, Source], out: str) -> None:
         if r.rotation:
             page = doc[pos]
             page.set_rotation((page.rotation + r.rotation) % 360)
+    _apply_marks(doc, marks)
     doc.set_toc(_toc(refs, sources))
     # garbage=3 retira de verdad el contenido de las páginas eliminadas.
     doc.save(out, garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_NONE)
     doc.close()
 
 
-def build(refs: list[PageRef], sources: dict[int, Source], target: str) -> None:
-    """Escribe el PDF en un temporal, lo comprueba y sustituye `target` de una vez."""
-    if not refs:
-        raise PdfError("El documento no tiene páginas.")
-    target = os.path.realpath(target)
+def tmp_prefix(pid: int) -> str:
+    """Temporales reconocibles: si se cancela la tarea, la ventana borra los de ese proceso."""
+    return f".euamopdf-{pid}-"
+
+
+def _new_mode() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+@contextmanager
+def _writing() -> Iterator[None]:
     try:
-        fd, tmp = tempfile.mkstemp(prefix=".euamopdf-", suffix=".tmp", dir=os.path.dirname(target))
-        os.close(fd)
-    except OSError as e:
-        raise PdfError(f"No se puede escribir en la carpeta: {e.strerror}.") from e
-    try:
-        if _is_untouched(refs, sources):
-            shutil.copyfile(sources[refs[0].source].path, tmp)  # idéntico, firmas incluidas
-        else:
-            _compose(refs, sources, tmp)
-        with _open(tmp) as check:
-            if len(check) != len(refs):
-                raise PdfError("La comprobación del PDF generado ha fallado; no se ha guardado nada.")
-        if os.path.exists(target):
-            mode = os.stat(target).st_mode & 0o777
-        else:
-            mask = os.umask(0)
-            os.umask(mask)
-            mode = 0o666 & ~mask
-        os.chmod(tmp, mode)
-        with open(tmp, "rb") as f:
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
+        yield
     except OSError as e:
         raise PdfError(f"No se ha podido guardar: {e.strerror or e}.") from e
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
 
 
-def split(refs: list[PageRef], sources: dict[int, Source], folder: str,
-          parts: list[tuple[str, list[int]]]) -> list[str]:
-    """Un fichero por parte. Nunca pisa ficheros existentes."""
-    written = []
-    for name, rows in parts:
+@contextmanager
+def atomic_output(target: str) -> Iterator[str]:
+    """Da una ruta temporal; si todo va bien, sustituye `target` de una vez."""
+    target = os.path.realpath(target)
+    with _writing():
+        fd, tmp = tempfile.mkstemp(prefix=tmp_prefix(os.getpid()), dir=os.path.dirname(target))
+        os.close(fd)
+        try:
+            yield tmp
+            os.chmod(tmp, os.stat(target).st_mode & 0o777 if os.path.exists(target) else _new_mode())
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+class OutputFolder:
+    """Varios ficheros: se preparan aparte y aparecen al terminar, sin pisar ninguno."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        self._items: list[tuple[str, str, str]] = []
+
+    def __enter__(self) -> OutputFolder:
+        with _writing():
+            self.tmp = tempfile.mkdtemp(prefix=tmp_prefix(os.getpid()), dir=self.folder)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def new(self, name: str, ext: str) -> str:
         name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" .")[:100] or "parte"
-        path, n = os.path.join(folder, f"{name}.pdf"), 2
-        while os.path.exists(path):
-            path, n = os.path.join(folder, f"{name} ({n}).pdf"), n + 1
-        build([refs[r] for r in rows], sources, path)
-        written.append(path)
-    return written
+        path = os.path.join(self.tmp, f"{len(self._items)}{ext}")
+        self._items.append((path, name, ext))
+        return path
+
+    def publish(self) -> list[str]:
+        written = []
+        with _writing():
+            for tmp, name, ext in self._items:
+                path, n = os.path.join(self.folder, name + ext), 2
+                while os.path.exists(path):
+                    path, n = os.path.join(self.folder, f"{name} ({n}){ext}"), n + 1
+                os.chmod(tmp, _new_mode())
+                os.rename(tmp, path)
+                written.append(path)
+        return written
+
+
+def compose(refs: Sequence[PageRef], sources: dict[int, Source], out: str,
+            marks: Sequence[PageMarks] = ()) -> None:
+    """Genera el PDF en `out` y comprueba que se puede abrir. `marks`: una entrada por página."""
+    if not refs:
+        raise PdfError("El documento no tiene páginas.")
+    if not any(marks) and _is_untouched(refs, sources):
+        shutil.copyfile(sources[refs[0].source].path, out)  # idéntico, firmas incluidas
+    else:
+        _compose(refs, sources, out, marks)
+    with _open(out) as check:
+        if len(check) != len(refs):
+            raise PdfError("La comprobación del PDF generado ha fallado; no se ha guardado nada.")
+
+
+def build(refs: Sequence[PageRef], sources: dict[int, Source], target: str,
+          marks: Sequence[PageMarks] = ()) -> None:
+    with atomic_output(target) as tmp:
+        compose(refs, sources, tmp, marks)
+
+
+def split(refs: Sequence[PageRef], sources: dict[int, Source], folder: str,
+          parts: list[tuple[str, list[int]]], marks: Sequence[PageMarks] = ()) -> list[str]:
+    """Un fichero por parte. Nunca pisa ficheros existentes."""
+    with OutputFolder(folder) as out:
+        for i, (name, rows) in enumerate(parts):
+            report(i, len(parts))
+            compose([refs[r] for r in rows], sources, out.new(name, ".pdf"),
+                    [marks[r] for r in rows] if marks else ())
+        return out.publish()

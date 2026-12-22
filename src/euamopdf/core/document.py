@@ -8,6 +8,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
+from .marks import HeaderFooter, Marks, PageMarks, Watermark, resolve
+
 
 @dataclass(frozen=True)
 class Source:
@@ -35,24 +37,32 @@ class PageRef:
 
 
 Pages = tuple[PageRef, ...]
+State = tuple[Pages, Marks]
 
 
 class Document:
     """Las operaciones devuelven las posiciones que deberían quedar seleccionadas."""
 
     def __init__(self, pages: Iterable[PageRef] = ()):
-        self._pages: Pages = tuple(pages)
-        self._saved: Pages = self._pages
-        self._undo: list[tuple[str, Pages]] = []
-        self._redo: list[tuple[str, Pages]] = []
+        self._state: State = (tuple(pages), Marks())
+        self._saved: State | None = self._state
+        self._undo: list[tuple[str, State]] = []
+        self._redo: list[tuple[str, State]] = []
 
     @property
     def pages(self) -> Pages:
-        return self._pages
+        return self._state[0]
+
+    @property
+    def marks(self) -> Marks:
+        return self._state[1]
+
+    def page_marks(self, row: int) -> PageMarks:
+        return resolve(self.marks, row, len(self.pages))
 
     @property
     def dirty(self) -> bool:
-        return self._pages != self._saved
+        return self._state != self._saved and bool(self.pages or self._saved)
 
     @property
     def undo_label(self) -> str | None:
@@ -63,65 +73,71 @@ class Document:
         return self._redo[-1][0] if self._redo else None
 
     def mark_saved(self) -> None:
-        self._saved = self._pages
+        self._saved = self._state
 
     def mark_unsaved(self) -> None:
-        """Para documentos recién combinados, que no existen en disco."""
-        self._saved = ()
+        """Para documentos combinados o convertidos, que no existen en disco."""
+        self._saved = None
 
-    def _set(self, label: str, pages: Iterable[PageRef]) -> None:
-        new = tuple(pages)
-        if new == self._pages:
+    def _set(self, label: str, pages: Iterable[PageRef] | None = None, marks: Marks | None = None) -> None:
+        new = (self.pages if pages is None else tuple(pages), marks or self.marks)
+        if new == self._state:
             return
-        self._undo.append((label, self._pages))
+        self._undo.append((label, self._state))
         self._redo.clear()
-        self._pages = new
+        self._state = new
 
     def undo(self) -> None:
         if self._undo:
-            label, pages = self._undo.pop()
-            self._redo.append((label, self._pages))
-            self._pages = pages
+            label, state = self._undo.pop()
+            self._redo.append((label, self._state))
+            self._state = state
 
     def redo(self) -> None:
         if self._redo:
-            label, pages = self._redo.pop()
-            self._undo.append((label, self._pages))
-            self._pages = pages
+            label, state = self._redo.pop()
+            self._undo.append((label, self._state))
+            self._state = state
+
+    def set_header(self, header: HeaderFooter | None) -> None:
+        self._set("encabezado y pie", marks=replace(self.marks, header=header))
+
+    def set_watermark(self, watermark: Watermark | None) -> None:
+        self._set("marca de agua", marks=replace(self.marks, watermark=watermark))
 
     def insert(self, at: int, refs: Iterable[PageRef], label: str = "insertar páginas") -> list[int]:
         refs = tuple(refs)
-        at = max(0, min(at, len(self._pages)))
-        self._set(label, self._pages[:at] + refs + self._pages[at:])
+        at = max(0, min(at, len(self.pages)))
+        self._set(label, self.pages[:at] + refs + self.pages[at:])
         return list(range(at, at + len(refs)))
 
     def move(self, rows: Iterable[int], at: int) -> list[int]:
         """Mueve `rows` delante de la página que ahora ocupa la posición `at`."""
         rows = sorted(set(rows))
         chosen = set(rows)
-        rest = [p for i, p in enumerate(self._pages) if i not in chosen]
+        rest = [p for i, p in enumerate(self.pages) if i not in chosen]
         at -= sum(r < at for r in rows)
-        moved = [self._pages[r] for r in rows]
+        moved = [self.pages[r] for r in rows]
         self._set("mover páginas", rest[:at] + moved + rest[at:])
         return list(range(at, at + len(moved)))
 
     def delete(self, rows: Iterable[int]) -> list[int]:
         rows = set(rows)
-        self._set("eliminar páginas", (p for i, p in enumerate(self._pages) if i not in rows))
-        return [min(min(rows), len(self._pages) - 1)] if rows and self._pages else []
+        self._set("eliminar páginas", (p for i, p in enumerate(self.pages) if i not in rows))
+        return [min(min(rows), len(self.pages) - 1)] if rows and self.pages else []
 
     def rotate(self, rows: Iterable[int], degrees: int) -> list[int]:
         rows = set(rows)
         self._set("girar páginas", (
             replace(p, rotation=(p.rotation + degrees) % 360) if i in rows else p
-            for i, p in enumerate(self._pages)))
+            for i, p in enumerate(self.pages)))
         return sorted(rows)
 
     def duplicate(self, rows: Iterable[int]) -> list[int]:
         rows = sorted(set(rows))
         if not rows:
             return []
-        return self.insert(rows[-1] + 1, [self._pages[r] for r in rows], "duplicar páginas")
+        return self.insert(rows[-1] + 1, [self.pages[r] for r in rows], "duplicar páginas")
 
 
 def parse_ranges(text: str, count: int) -> list[list[int]]:

@@ -8,10 +8,11 @@ from PySide6.QtGui import QImage, QPixmap
 
 from ..core import engine
 from ..core.document import PageRef
+from ..core.marks import PageMarks
 from ..session import Session
 from ..workers import Worker
 
-Key = tuple[int, int, int, float]
+Key = tuple  # (función, argumentos...)
 
 
 class Renderer(QObject):
@@ -21,7 +22,7 @@ class Renderer(QObject):
     def __init__(self, session: Session, max_bytes: int, parent: QObject | None = None):
         super().__init__(parent)
         self._session = session
-        self._worker = Worker()
+        self._worker = Worker(session.folder)
         self._cache: OrderedDict[Key, QPixmap] = OrderedDict()
         self._bytes = 0
         self._max = max_bytes
@@ -35,27 +36,40 @@ class Renderer(QObject):
         """Pixmap si ya está; si no, lo encarga y avisará con `ready`."""
         if ref.source is None:
             return None
-        key = (ref.source, ref.index, ref.rotation, round(scale, 3))
+        return self._lookup(self._key(ref, scale))
+
+    def get_marks(self, ref: PageRef, marks: PageMarks, scale: float) -> QPixmap | None:
+        """Capa transparente con numeración, encabezados y marca de agua."""
+        return self._lookup(("marks", ref.view_size, marks, round(scale, 3))) if marks else None
+
+    @staticmethod
+    def _key(ref: PageRef, scale: float) -> Key:
+        return ("page", ref.source, ref.index, ref.rotation, round(scale, 3))
+
+    def _lookup(self, key: Key) -> QPixmap | None:
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
         if key != self._busy and key not in self._failed:
             self._wanted[key] = None
             self._wanted.move_to_end(key)
-            while len(self._wanted) > 80:
+            while len(self._wanted) > 200:
                 self._wanted.popitem(last=False)
             QTimer.singleShot(0, self._next)
         return None
 
     def failed(self, ref: PageRef, scale: float) -> bool:
-        return (ref.source, ref.index, ref.rotation, round(scale, 3)) in self._failed
+        return self._key(ref, scale) in self._failed
 
     def _next(self) -> None:
         if self._busy or not self._wanted or self._closed:
             return
         key, _ = self._wanted.popitem()
         self._busy = key
-        future = self._worker.submit(engine.render, self._session.sources[key[0]], *key[1:])
+        if key[0] == "page":
+            future = self._worker.submit(engine.render, self._session.sources[key[1]], *key[2:])
+        else:
+            future = self._worker.submit(engine.render_marks, *key[1:])
         future.add_done_callback(lambda f, k=key: self._closed or self._done.emit(k, f))
 
     def _finish(self, key: Key, future) -> None:
@@ -65,7 +79,8 @@ class Renderer(QObject):
         except Exception:  # página ilegible o proceso caído: se marca y se sigue
             self._failed.add(key)
         else:
-            pix = QPixmap.fromImage(QImage(data, w, h, stride, QImage.Format.Format_RGB888))
+            fmt = QImage.Format.Format_RGB888 if key[0] == "page" else QImage.Format.Format_RGBA8888_Premultiplied
+            pix = QPixmap.fromImage(QImage(data, w, h, stride, fmt))
             self._cache[key] = pix
             self._bytes += w * h * 4
             while self._bytes > self._max and len(self._cache) > 1:

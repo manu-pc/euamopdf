@@ -7,7 +7,7 @@ from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QAbstractScrollArea
 
-from ..core.document import Pages
+from ..core.document import Document, Pages
 from .render import Renderer
 
 GAP = 14
@@ -21,6 +21,7 @@ class Viewer(QAbstractScrollArea):
     def __init__(self, renderer: Renderer, parent=None):
         super().__init__(parent)
         self._renderer = renderer
+        self._document = Document()
         self._pages: Pages = ()
         self._tops: list[int] = []
         self._zoom = 1.0
@@ -34,8 +35,9 @@ class Viewer(QAbstractScrollArea):
     def zoom(self) -> float:
         return self._zoom
 
-    def set_pages(self, pages: Pages) -> None:
-        self._pages = pages
+    def set_document(self, document: Document) -> None:
+        self._document = document
+        self._pages = document.pages
         self._layout()
         self._current = -1
         self._track()
@@ -133,3 +135,6 @@ class Viewer(QAbstractScrollArea):
             elif self._renderer.failed(ref, scale):
                 p.setPen(QColor("#b00020"))
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.tr("No se puede mostrar esta página"))
+            layer = self._renderer.get_marks(ref, self._document.page_marks(i), scale)
+            if layer:
+                p.drawPixmap(rect, layer)

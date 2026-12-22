@@ -8,6 +8,7 @@ import pytest
 
 from euamopdf.core import engine
 from euamopdf.core.document import PageRef, Source
+from euamopdf.core.marks import HeaderFooter, Marks, Watermark, resolve
 
 
 class Srcs:
@@ -130,7 +131,7 @@ def test_failed_save_keeps_original(make_pdf, srcs, tmp_path, monkeypatch):
     target = folder / "x.pdf"
     target.write_bytes(b"original")
 
-    def boom(*a):
+    def boom(*a, **k):
         raise OSError(28, "No queda espacio")
     monkeypatch.setattr(engine, "_compose", boom)
     with pytest.raises(engine.PdfError):
@@ -186,3 +187,46 @@ def test_layers_attachments_and_lang_survive(make_pdf, srcs, tmp_path):
     with pymupdf.open(out) as d:
         assert [g["name"] for g in d.get_ocgs().values()] == ["capa"]
         assert d.embfile_get("datos.txt") == b"hola" and d.language == "es"
+
+
+@pytest.mark.parametrize("own", [0, 90, 180, 270])
+@pytest.mark.parametrize("extra", [0, 90])
+def test_marks_match_preview(make_pdf, srcs, tmp_path, own, extra):
+    """Lo guardado coincide con lo que se ve: capa previa sobre la página, con giros y recortes."""
+    import numpy as np
+    path = make_pdf("a", 1, size=(400, 600))
+    with pymupdf.open(path) as d:
+        d[0].set_mediabox(pymupdf.Rect(-30, -40, 370, 560))
+        d[0].set_cropbox(pymupdf.Rect(20, 50, 360, 540))
+        d[0].set_rotation(own)
+        d.save(path + "x")
+    os.replace(path + "x", path)
+    ref = srcs.add(path)[0]
+    ref = PageRef(ref.source, 0, ref.size, extra)
+    marks = resolve(Marks(HeaderFooter(("Título ñ", "", "€", "", "Página {n} de {total}", "")), Watermark("BORRADOR")), 0, 7)
+    out = str(tmp_path / "out.pdf")
+    engine.build([ref], srcs.map, out, [marks])
+    valid(out)
+    plain = engine.render(srcs.map[1], 0, extra, 2)
+    layer = engine.render_marks(ref.view_size, marks, 2)
+    final = engine.render(Source(9, out, ""), 0, 0, 2)
+    assert plain[:2] == layer[:2] == final[:2]
+    get = lambda r, n: np.frombuffer(r[3], np.uint8).reshape(r[1], r[2])[:, :r[0] * n].reshape(r[1], r[0], n).astype(int)
+    a = get(layer, 4)
+    expected = a[..., :3] + get(plain, 3) * (255 - a[..., 3:]) // 255
+    assert (abs(expected - get(final, 3)).max(2) > 90).mean() < 0.002
+    with pymupdf.open(out) as d:
+        assert "Página 1 de 7" in d[0].get_text() and "Título ñ" in d[0].get_text()
+
+
+def test_marks_after_unbalanced_content(make_pdf, srcs, tmp_path):
+    path = make_pdf("a", 1)
+    with pymupdf.open(path) as d:
+        x = d[0].get_contents()[0]
+        d.update_stream(x, b"0.1 0 0 0.1 0 0 cm " + d.xref_stream(x))
+        d.save(path + "x")
+    out = str(tmp_path / "out.pdf")
+    engine.build(srcs.add(path + "x"), srcs.map, out, [resolve(Marks(HeaderFooter()), 0, 1)])
+    with pymupdf.open(out) as d:
+        word = d[0].get_text("words")[-1]
+    assert word[4] == "1" and 290 < word[0] < 300 and 800 < word[1] < 815

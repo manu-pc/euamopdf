@@ -33,9 +33,13 @@ class Session:
         self.infos: dict[int, Info] = {}
         self._next = 0
 
+    @property
+    def folder(self) -> str:
+        return self._dir.name
+
     def copy(self, path: str) -> str:
         self._next += 1
-        dest = os.path.join(self._dir.name, f"{self._next}.pdf")
+        dest = os.path.join(self._dir.name, f"{self._next}{Path(path).suffix.lower()}")
         shutil.copyfile(path, dest)
         return dest
 

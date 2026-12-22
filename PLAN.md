@@ -1,6 +1,6 @@
 # Plan: app de escritorio offline para PDF
 
-Estado (2026-12-22): fases 0 y 1 hechas. Resultados en las secciones 8 y 9.
+Estado (2026-12-22): fases 0, 1 y 2 hechas. Resultados en las secciones 8 a 10.
 
 ## 1. Principios
 
@@ -37,12 +37,15 @@ Estado (2026-12-22): fases 0 y 1 hechas. Resultados en las secciones 8 y 9.
 src/euamopdf/
   core/          sin Qt
     document.py    lista de páginas, deshacer/rehacer, rangos
-    engine.py      único sitio que usa PyMuPDF: abrir, dibujar, componer, dividir
+    marks.py       numeración, encabezado y pie, marca de agua
+    engine.py      PyMuPDF: abrir, dibujar, componer, dividir, guardar
+    convert.py     imágenes, Office, Word, compresión
+    progress.py    avance de la tarea en curso
   session.py     copias privadas de los PDF abiertos
   workers.py     procesos aparte para el motor
   ui/            ventana, miniaturas, visor, cola de render
 tests/
-(fases siguientes: core/convert, forms, stamp, ocr, sign; cli.py)
+(fases siguientes: core/forms, ocr, sign; cli.py)
 ```
 
 Decisiones clave:
@@ -134,3 +137,11 @@ Consecuencias para el diseño:
 - `Document.select` de PyMuPDF descarta el formulario, las capas y los adjuntos del PDF. `engine._select` los conserva; usar siempre esa función.
 - Comprobado con 4 PDF reales (57 páginas mezcladas, invertidas y giradas): resultado válido para qpdf y mismo aspecto que los originales.
 - Pendiente: dividir por tamaño, recortar, cancelar tareas largas, etiquetas de página (i, ii, 1…) tras reordenar. Falta probar con un escaneado y un formulario con campos reales.
+
+## 10. Resultados de la fase 2
+
+- **Marcas:** son propiedades del documento y se recalculan al reordenar. La vista previa y el PDF guardado se comparan píxel a píxel en las pruebas, con giros y recortes.
+- **Office → PDF:** LibreOffice se ejecuta sin red (`unshare`) y con los enlaces externos bloqueados. Sin eso, un documento con una imagen enlazada sí hace peticiones.
+- **PDF → DOCX:** recupera listas y títulos, incluye anotaciones y campos, y avisa si falta texto. Siguen fallando las tablas complejas (anchos de columna) y las figuras hechas con recuadros.
+- **Compresión:** propia (`convert._shrink_images`). `Document.rewrite_images` de PyMuPDF aumentaba el tamaño de un PDF real de 3,4 a 4,6 MB.
+- **Pendiente:** marca de agua con imagen, texto/Markdown, tablas → CSV, extraer imágenes incrustadas.
