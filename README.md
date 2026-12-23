@@ -18,7 +18,6 @@ En desarrollo. Por ahora permite:
 - comparar dos documentos;
 - procesar muchos ficheros con una misma receta.
 
-El resto del plan está en [PLAN.md](PLAN.md).
 
 ## Ejecutar
 
