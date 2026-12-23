@@ -28,6 +28,8 @@ class Viewer(QAbstractScrollArea):
         self._zoom = 1.0
         self._fit = True
         self._current = -1
+        self.found: list[tuple[int, tuple]] = []  # apariciones de lo buscado: fila y rectángulos
+        self.found_now = -1
         self.editor = Editor(self)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         renderer.ready.connect(self.viewport().update)
@@ -118,6 +120,16 @@ class Viewer(QAbstractScrollArea):
         if 0 <= row < len(self._tops):
             self.verticalScrollBar().setValue(self._tops[row] - GAP // 2)
 
+    def show_found(self, n: int) -> None:
+        self.found_now = n
+        row, rects = self.found[n]
+        rect = self.editor._view_rect(row, rects[0])
+        if not self.viewport().rect().contains(rect.toRect()):
+            for bar, middle, size in ((self.verticalScrollBar(), rect.center().y(), self.viewport().height()),
+                                      (self.horizontalScrollBar(), rect.center().x(), self.viewport().width())):
+                bar.setValue(bar.value() + round(middle - size / 2))
+        self.viewport().update()
+
     def _track(self) -> None:
         self.editor.finish()
         self.viewport().update()
@@ -199,4 +211,9 @@ class Viewer(QAbstractScrollArea):
             layer = self.renderer.get_marks(ref, self.document.page_marks(i), scale)
             if layer:
                 p.drawPixmap(rect, layer)
+            for n, (row, rects) in enumerate(self.found):
+                if row == i:
+                    for r in rects:
+                        p.fillRect(self.editor._view_rect(i, r), QColor(255, 120, 0, 130) if n == self.found_now
+                                   else QColor(255, 220, 0, 90))
             self.editor.paint(p, i)

@@ -7,3 +7,6 @@ spikes/out/
 
 # Muestras personales: no publicar
 pdfs/
+
+# Notas de diseño locales
+PLAN.md

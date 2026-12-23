@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=euamopdf
+GenericName=Editor de PDF
+GenericName[en]=PDF editor
+Comment=Combinar, editar, firmar y convertir PDF sin conexión
+Comment[en]=Merge, edit, sign and convert PDF files offline
+Exec=euamopdf %F
+Icon=euamopdf
+Terminal=false
+Categories=Office;
+MimeType=application/pdf;
+Keywords=PDF;combinar;dividir;firmar;censurar;OCR;
+StartupWMClass=euamopdf

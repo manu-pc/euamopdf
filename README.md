@@ -2,7 +2,9 @@
 
 Editor de PDF de escritorio para Linux que funciona **completamente sin conexión**: tus documentos no salen del equipo.
 
-En desarrollo. Por ahora permite:
+![Ventana de euamopdf](docs/ventana.png)
+
+Es un proyecto personal, publicado por si le sirve a alguien. Permite:
 
 - ver, combinar, dividir, reordenar, girar, duplicar, eliminar y extraer páginas;
 - numerar páginas, poner encabezado y pie, y marca de agua;
@@ -15,11 +17,22 @@ En desarrollo. Por ahora permite:
 - reconocer el texto de páginas escaneadas (OCR);
 - firmar con certificado (`.p12`) y comprobar firmas;
 - crear campos de formulario;
+- buscar, censurar todas las apariciones de un texto e imprimir;
 - comparar dos documentos;
 - procesar muchos ficheros con una misma receta.
 
+El [manual](src/euamopdf/ui/manual.md) también se abre dentro de la aplicación con F1.
 
-## Ejecutar
+## Instalar
+
+Para Linux de 64 bits con glibc 2.35 o posterior (Ubuntu 22.04, Mint 21, Debian 12…). Descarga el paquete desde [Releases](https://github.com/manu-pc/euamopdf/releases). También puedes crearlo con `packaging/build.sh`, que lo deja en `dist/`.
+
+- **Ubuntu, Mint, Debian:** `sudo apt install ./euamopdf_0.1.0_amd64.deb`
+- **Otras, o sin permisos de administrador:** descomprime el `.tar.gz` y ejecuta `./instalar.sh`. Se quita con `./instalar.sh --quitar`.
+
+`euamopdf --comprobar` prueba cada función en tu equipo. Para que los PDF se abran siempre con euamopdf, elígelo en «Abrir con» desde el gestor de ficheros.
+
+## Ejecutar desde el código
 
 Necesita [uv](https://docs.astral.sh/uv/) y, en X11, la librería `libxcb-cursor0`.
 

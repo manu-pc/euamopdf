@@ -183,6 +183,11 @@ class Document:
         old = self.pages[row].edits
         self._set_edits(row, (*(e for i, e in enumerate(old) if i != drop), *new), label)
 
+    def add_edits(self, edits: dict[int, Edit], label: str) -> None:
+        """Una edición más en cada una de esas páginas, en un solo paso."""
+        self._set(label, (replace(p, edits=(*p.edits, edits[i])) if i in edits else p
+                          for i, p in enumerate(self.pages)))
+
     def set_layers(self, layers: dict[int, Edit]) -> None:
         """Capas de texto reconocido, una por página, en un solo paso."""
         self._set("reconocer texto", (

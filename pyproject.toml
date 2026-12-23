@@ -1,6 +1,6 @@
 [project]
 name = "euamopdf"
-version = "0.0.1"
+version = "0.1.0"
 description = "Editor y conversor de PDF de escritorio, completamente offline"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,6 +14,7 @@ dependencies = [
     "pymupdf>=1.28,<2",  # la 2.x descoloca el texto que sigue a lo censurado
     "pyside6-essentials>=6.12.1",
     "pyhanko>=0.38",
+    "tzdata>=2026.1",
 ]
 
 [build-system]

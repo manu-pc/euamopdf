@@ -18,7 +18,7 @@ from pathlib import Path
 import pymupdf
 
 from .document import Content
-from .engine import OutputFolder, PdfError, _font, atomic_output, check_output, compose, encryption
+from .engine import MAX_PIXELS, OutputFolder, PdfError, _font, atomic_output, check_output, compose, encryption
 from .progress import report
 
 IMAGES = (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif")
@@ -117,6 +117,23 @@ def to_images(content: Content, folder: str, names: list[str], fmt: str, dpi: in
                 path = out.new(names[i], f".{fmt}")
                 pix.save(path, jpg_quality=90) if fmt == "jpg" else pix.save(path)
         return out.publish()
+
+
+def pictures(content: Content, rows: list[int], dpi: int, folder: str) -> list[str]:
+    """Páginas en PNG, para imprimirlas."""
+    paths, pdf = [], os.path.join(folder, "doc.pdf")
+    compose(replace(content, protection=None), pdf)
+    with pymupdf.open(pdf) as doc:
+        for n, row in enumerate(rows):
+            report(n, len(rows))
+            page = doc[row]
+            scale = min(dpi / 72, (MAX_PIXELS / abs(page.rect)) ** 0.5)
+            path = os.path.join(folder, f"{n}.png")
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            pix.set_dpi(round(scale * 72), round(scale * 72))
+            pix.save(path)
+            paths.append(path)
+    return paths
 
 
 # nivel: (ppp máximos, calidad JPEG)

@@ -8,17 +8,20 @@ from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QImage, QKeySequence
-from PySide6.QtWidgets import (QDockWidget, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QProgressDialog, QSplitter, QStackedWidget, QStyle, QToolButton)
+from PySide6.QtWidgets import (QDialog, QDockWidget, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
+                               QMessageBox, QProgressDialog, QSplitter, QStackedWidget, QStyle, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-from ..core import batch, compare, convert, engine, ocr, sign
+from .. import __version__
+from ..core import batch, compare, convert, engine, ocr, search, sign
 from ..core.document import Content, Document, PageRef
-from ..core.edits import Bookmark, Protection
+from ..core.edits import Bookmark, Edit, Protection
 from ..session import Session
 from ..workers import Worker
 from .bookmarks import BookmarkPanel
 from .dialogs import ChoiceDialog, ColorButton, HeaderDialog, ImagesDialog, ProtectDialog, WatermarkDialog, clean_uri
 from .editing import SELECT
+from . import printing
+from .find import FindBar
 from .render import Renderer
 from .signature import SignatureDialog
 from .split_dialog import SplitDialog
@@ -62,7 +65,14 @@ class MainWindow(QMainWindow):
         self.viewer = Viewer(self._page_renderer)
         split = QSplitter()
         split.addWidget(self.thumbs)
-        split.addWidget(self.viewer)
+        self.find = FindBar()
+        right = QWidget()
+        column = QVBoxLayout(right)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.find)
+        column.addWidget(self.viewer)
+        split.addWidget(right)
         split.setStretchFactor(1, 1)
         split.setSizes([360, 740])
         hint = QLabel(self.tr("Arrastra aquí PDF, imágenes o documentos\no pulsa Ctrl+O para abrirlos"))
@@ -90,6 +100,10 @@ class MainWindow(QMainWindow):
         self.thumbs.customContextMenuRequested.connect(
             lambda pos: self._page_menu.exec(self.thumbs.viewport().mapToGlobal(pos)))
         self.viewer.zoom_changed.connect(lambda _: self._update_status())
+        self.find.search.connect(self._search)
+        self.find.show_match.connect(self.viewer.show_found)
+        self.find.redact_all.connect(self._redact_found)
+        self.find.closed.connect(self._end_search)
         self._current_page = -1
         self.viewer.page_changed.connect(self._set_current)
         self._refresh()
@@ -114,6 +128,12 @@ class MainWindow(QMainWindow):
         self.a_add = act(t("Añadir ficheros…"), self.ask_insert, "Ctrl+Shift+O", "list-add", S.SP_FileDialogNewFolder)
         self.a_save = act(t("Guardar"), self.save, K.Save, "document-save", S.SP_DialogSaveButton)
         self.a_save_as = act(t("Guardar como…"), self.save_as, "Ctrl+Shift+S", "document-save-as")
+        self.a_print = act(t("Imprimir…"), self.print_, K.Print, "document-print")
+        self.a_find = act(t("Buscar…"), lambda: self.find.start(self.viewer.editor.selected_text()), K.Find, "edit-find")
+        self.a_next = act(t("Buscar siguiente"), lambda: self.find.step(1), "F3")
+        self.a_previous = act(t("Buscar anterior"), lambda: self.find.step(-1), "Shift+F3")
+        self.a_help = act(t("Manual"), self.show_manual, "F1", "help-contents")
+        self.a_about = act(t("Acerca de euamopdf"), self.about, None, "help-about")
         self.a_extract = act(t("Extraer selección…"), self.extract, "Ctrl+E")
         self.a_split = act(t("Dividir…"), self.split, None, "edit-cut")
         self.a_quit = act(t("Salir"), self.close, "Ctrl+Q", "application-exit")
@@ -170,8 +190,9 @@ class MainWindow(QMainWindow):
         self.a_export.setIcon(icon if not icon.isNull() else self.style().standardIcon(S.SP_ArrowUp))
         self.a_export.setIconText(t("Exportar"))
         fill(bar.addMenu(t("&Archivo")), [self.a_open, self.a_add, None, self.a_save, self.a_save_as,
-                                          self.a_export, self.a_protect, self.a_clean, None, self.a_extract, self.a_split, None, self.a_quit])
-        fill(bar.addMenu(t("&Editar")), [self.a_undo, self.a_redo, None, self.a_copy, self.a_all])
+                                          self.a_export, self.a_protect, self.a_clean, None, self.a_print, None, self.a_extract, self.a_split, None, self.a_quit])
+        fill(bar.addMenu(t("&Editar")), [self.a_undo, self.a_redo, None, self.a_copy, self.a_all, None,
+                                         self.a_find, self.a_next, self.a_previous])
         page_items = [self.a_left, self.a_right, None, self.a_dup, self.a_blank, self.a_delete, None, self.a_extract]
         self._annotate_menu = QMenu(t("A&notar"), self)
         self._page_menu = fill(bar.addMenu(t("&Páginas")), page_items)
@@ -179,6 +200,7 @@ class MainWindow(QMainWindow):
         fill(bar.addMenu(t("&Marcas")), [self.a_header, self.a_mark])
         fill(bar.addMenu(t("&Herramientas")), [self.a_ocr, None, self.a_sign, self.a_verify, None, self.a_compare, self.a_batch])
         self._view_menu = fill(bar.addMenu(t("&Ver")), [self.a_in, self.a_out, self.a_real, self.a_fit])
+        fill(bar.addMenu(t("A&yuda")), [self.a_help, self.a_about])
         tools = self.addToolBar(t("Principal"))
         tools.setMovable(False)
         tools.setIconSize(QSize(20, 20))
@@ -379,6 +401,7 @@ class MainWindow(QMainWindow):
 
     # --- estado de la ventana -------------------------------------------------
     def _refresh(self, select: list[int] | None = None) -> None:
+        self._forget_search()
         self.viewer.editor.clear()
         self.model.reset(self.document)
         self.viewer.set_document(self.document)
@@ -392,7 +415,8 @@ class MainWindow(QMainWindow):
         has_pages, has_rows = bool(self.document.pages), bool(self.thumbs.rows())
         for a in (self.a_save, self.a_save_as, self.a_split, self.a_all, self.a_header, self.a_mark,
                   self.a_export, self.a_images, self.a_docx, self.a_compress, self.a_flat, self.a_protect, self.a_clean,
-                  self.a_pdfa, self.a_ocr, self.a_sign, self.a_verify, self.a_compare):
+                  self.a_pdfa, self.a_ocr, self.a_sign, self.a_verify, self.a_compare,
+                  self.a_print, self.a_find, self.a_next, self.a_previous):
             a.setEnabled(has_pages)
         for a in (self.a_left, self.a_right, self.a_delete, self.a_dup, self.a_extract):
             a.setEnabled(has_rows)
@@ -460,6 +484,7 @@ class MainWindow(QMainWindow):
 
     def _content_changed(self) -> None:
         """Las páginas son las mismas: se conservan la selección y la posición."""
+        self._forget_search()
         self._load_bookmarks()
         self._update_actions()
         self.thumbs.viewport().update()
@@ -853,6 +878,78 @@ class MainWindow(QMainWindow):
                                            convert.to_pdfa)
             if done:
                 self.statusBar().showMessage(self.tr("Guardado en {}").format(path), 6000)
+
+    # --- buscar, imprimir y ayuda ---------------------------------------------------------
+    def _search(self, text: str) -> None:
+        self.viewer.editor.finish()
+        pages = self.document.pages
+        values = {s: self.document.source_values(s) for s in {r.source for r in pages} if s is not None}
+        found = self._try(self.tr("Buscar"), self.tr("Buscando…"), search.search, pages, self.session.sources, values, text)
+        if found is None:
+            return
+        self.viewer.found = found
+        here = max(0, self._current_page)
+        first = next((n for n, (row, _) in enumerate(found) if row >= here), 0)
+        self.find.set_results(text, len(found), first)
+        self.find.text.setFocus()
+        self.viewer.viewport().update()
+
+    def _forget_search(self) -> None:
+        self.viewer.found, self.viewer.found_now = [], -1
+        self.find.forget()
+
+    def _end_search(self) -> None:
+        self._forget_search()
+        self.viewer.viewport().update()
+        self.viewer.setFocus()
+
+    def _redact_found(self) -> None:
+        by_page: dict[int, list] = {}
+        for row, rects in self.viewer.found:
+            by_page.setdefault(row, []).extend(rects)
+        count = len(self.viewer.found)
+        self.document.add_edits({row: Edit("redact", tuple(r)) for row, r in by_page.items()}, self.tr("censurar todas"))
+        self._content_changed()
+        self.statusBar().showMessage(self.tr("{} apariciones censuradas. Revísalas antes de guardar.").format(count)
+                                     if count < search.LIMIT else
+                                     self.tr("Censuradas las primeras {}: vuelve a buscar por si quedan más.").format(count), 10000)
+
+    def print_(self) -> None:
+        title = self.tr("Imprimir")
+        content = self._content()
+        chosen = printing.ask(title, self.stem, len(content.pages), max(0, self._current_page), self.thumbs.rows(), self)
+        if not chosen:
+            return
+        printer, rows = chosen
+        folder = self.session.new_path("")
+        os.mkdir(folder)
+        try:
+            dpi = printing.resolution(printer)
+            pictures = self._try(title, self.tr("Preparando las páginas…"), convert.pictures, content, rows, dpi, folder)
+            if pictures is None:
+                return
+            if printing.paint(printer, pictures, dpi):
+                self.statusBar().showMessage(self.tr("Enviadas {} páginas a la impresora").format(len(rows)), 6000)
+            else:
+                QMessageBox.warning(self, title, self.tr("No se ha podido imprimir. Revisa la impresora."))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def show_manual(self) -> None:
+        self._manual = QDialog(self, Qt.WindowType.Window)
+        self._manual.setWindowTitle(self.tr("Manual de euamopdf"))
+        self._manual.resize(720, 680)
+        text = QTextBrowser()
+        text.setMarkdown(Path(__file__).with_name("manual.md").read_text(encoding="utf-8"))
+        QVBoxLayout(self._manual).addWidget(text)
+        self._manual.show()
+
+    def about(self) -> None:
+        QMessageBox.about(self, self.tr("Acerca de euamopdf"), self.tr(
+            "<h3>euamopdf {}</h3><p>Editor de PDF que funciona completamente sin conexión.</p>"
+            "<p>Software libre con licencia AGPL-3.0 o posterior, sin ninguna garantía. El código está en "
+            "https://github.com/manu-pc/euamopdf</p>"
+            "<p>Usa Qt, PySide6, PyMuPDF, pikepdf, pdf2docx, pyHanko y otras librerías libres.</p>").format(__version__))
 
     # --- herramientas ------------------------------------------------------------------
     def recognise(self) -> None:
